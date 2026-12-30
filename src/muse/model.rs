@@ -79,6 +79,8 @@ impl<'a> Loader<'a> {
         self.vram += n;
         hip::try_malloc(n).map_err(|e| format!("not enough VRAM for the model: {e}"))
     }
+    /// The first `n` bytes of weights go into one piece, which can be lent to something else for a while.
+    pub fn lend(&mut self, n: usize) -> Result<Ptr, String> { self.desk = (self.get(n)?, n, 0); Ok(self.desk.0) }
     pub fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
         let v = self.g.floats(name)?;
         if v.len() != n { return Err(format!("{name}: expected {n} values, found {}", v.len())); }
@@ -89,6 +91,8 @@ impl<'a> Loader<'a> {
     }
     /// A matrix in the layout of mixed.rs, in any format that has.
     pub fn mix(&mut self, parts: &[(String, usize)], k: usize) -> Result<Mat, String> { self.any(parts, false, k, &mixed::ALL, true) }
+    /// One matrix of a draft model, laid out like those of `mix`.
+    pub fn few(&mut self, name: &str, k: usize, rows: usize) -> Result<Mat, String> { self.any(&[(name.to_string(), rows)], false, k, &[Q8_0, Q4_0], true) }
     pub fn mat(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32]) -> Result<Mat, String> { self.any(parts, pair, k, kinds, false) }
     fn any(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32], mix: bool) -> Result<Mat, String> {
         let ty = self.g.tensor(&parts[0].0)?.ty;

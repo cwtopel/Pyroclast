@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[path = "chats.rs"]
-mod chats;
+pub(crate) mod chats;
 use chats::{Chat, JointKernels, Part, Pays, Writing};
 
 pub const WIDEST: usize = 16; // most tokens in one pass: the rows of a matrix operand
@@ -232,7 +232,7 @@ unsafe impl Send for Engine {}
 
 fn p<T>(x: *mut T) -> Ptr { x as Ptr }
 /// One random number per position, so the text does not depend on how it was cut into passes.
-fn uniform(seed: u64, pos: usize) -> f32 {
+pub(crate) fn uniform(seed: u64, pos: usize) -> f32 {
     let mut x = (seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_add((pos as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

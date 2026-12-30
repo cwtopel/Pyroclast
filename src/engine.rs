@@ -214,8 +214,10 @@ const CROWD: usize = 6;
 /// Seconds after which an idle chat makes room for experts while others are at work.
 const IDLE: u64 = 60;
 /// An answer that is being written: what is needed to go on with it.
-struct Writing { input: u32, left: usize, sp: Sampling, repeats: Option<Repeats>, begun: bool, over: bool, told: crate::run::Told }
-impl Writing { fn new(first: u32, max: usize, sp: &Sampling) -> Writing { Writing { input: first, left: max, sp: *sp, repeats: None, begun: false, over: false, told: Default::default() } } }
+/// `trust`: under penalties most guesses are wrong. Such an answer has its own trust, pace and rest, so that it spoils no other.
+struct Writing { input: u32, left: usize, sp: Sampling, repeats: Option<Repeats>, trust: Option<Box<Trust>>, begun: bool, over: bool, told: crate::run::Told }
+type Trust = ([[f32; 10]; VT - 1], (f32, f32), usize);
+impl Writing { fn new(first: u32, max: usize, sp: &Sampling) -> Writing { Writing { input: first, left: max, sp: *sp, repeats: None, trust: None, begun: false, over: false, told: Default::default() } } }
 /// A pass for several chats: chat i has the rows first[i] to first[i + 1] - 1. `from`: its state before them; `to`: where the state after
 /// each row goes; `kv`, `pos`, `past`: each row's cache, position and list of tokens.
 #[allow(dead_code)]
@@ -298,6 +300,7 @@ pub struct Engine {
     pace: [(f32, f32); 2], // recent tokens and milliseconds per pass, without and with guesses
     rest: usize,         // tokens to write without the draft head, because it did not pay
     trust: [[f32; 10]; VT - 1], // how often a guess is right, by its position and the draft head's confidence
+    refused: Option<(u32, f32)>, // the guess after the last ones that was not sure enough; only Gemma's draft model tells
     last_h: Ptr,         // final hidden states of the last `last_n` processed tokens, for the draft head
     last_n: usize,
     last_chunk: bool,    // of the prompt being read
@@ -434,7 +437,7 @@ fn pow2_le(n: usize) -> usize { if n == 0 { 0 } else { 1 << (usize::BITS - 1 - n
 /// `--kv` format; returns the plan and the chunk size (shrunk when that lets the window fit a power of two).
 fn kv_plan(ctx: usize, chunk: usize, kv_spill: usize, kv_window: usize, scratch: impl Fn(usize) -> usize, arena_len: usize, size: usize, kv_kv_block: usize, kv_idx_block: usize, kv_name: &str) -> Result<(KvPlan, usize), String> {
     if kv_spill == 0 { return Ok((KvPlan::default(), chunk)); }
-    if kv_kv_block == 0 || kv_idx_block == 0 { return Err("KV streaming: invalid block size".into()); }
+    if kv_kv_block == 0 { return Err("KV streaming: invalid block size".into()); }
     let spill_blocks = kv_spill / kv_kv_block;
     let mib = kv_kv_block as f64 / (1u64 << 20) as f64;
     if spill_blocks == 0 { return Err(format!("--kv-spill is smaller than one spill block ({mib:.2} MiB for --kv {kv_name})")); }
@@ -667,7 +670,7 @@ impl Engine {
         });
         let kv_top = arena + arena_len as Ptr;
         let mut e = Engine {
-            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
+            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -1380,6 +1383,7 @@ impl Engine {
         self.adjust = [0; VT];
         let mut repeats = if w.begun { w.repeats.take() } else { Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect()) };
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
+        if repeats.is_some() { self.other_trust(w); }
         let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.max(self.opt.guess.min(DRAFTS)).min(self.widest() - 1) }; // small cards: passes of four
         if most > 0 && !w.begun { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
         self.service(true);
@@ -1438,10 +1442,9 @@ impl Engine {
                         if m_draft { self.draft_catch_up(input); }
                         (p(self.h_ids) + 32, text.clone(), vec![])
                     } else {
-                        // the guesser may use the random numbers of the model's own draw, where that simply adds one to every score
-                let luck = if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 };
-                let at = self.tokens.len();
-                let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(at + i))));
+                        // the guesser may use the random numbers of the model's own draw
+                        let at = self.tokens.len();
+                        let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (sp, std::array::from_fn(|i| uniform(at + i))));
                         (ids, g.iter().map(|x| x.0).collect(), g.iter().map(|x| x.1).collect::<Vec<f32>>())
                     };
                     let drafted = sure.len();
@@ -1477,6 +1480,7 @@ impl Engine {
                     seen = sent;
                     if self.opt.belt != Some(1) { self.swap_in(sent, seen, false); }
                     for i in 0..drafted.min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
+                    if let Some((tok, sure)) = self.refused.take() { if used == n && !stop { self.judge(n - 1, sure, tok == input); } }
                     let news: Vec<u32> = self.tokens[at.min(self.tokens.len())..].iter().copied().chain(std::iter::once(input)).collect();
                     self.look.learn(&text, &news);
 let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
@@ -1555,6 +1559,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if stamps().is_some() { println!("{} passes", self.svc.cache.lock().unwrap().1.passes - stamped); self.report_stamps(got, host0.elapsed().as_secs_f64()); }
         self.finish_swap();
         self.service(false);
+        if repeats.is_some() { self.other_trust(w); }
         (w.input, w.repeats, w.begun) = (input, repeats, true);
         w.left = w.left.saturating_sub(got);
         w.over = stopped || w.left == 0 || end(self);
@@ -1562,6 +1567,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let late = self.svc.lost.swap(false, AcqRel);
         if fault.is_none() && late && !w.over { fault = Some(TOO_LATE); }
         if fault.is_some() || late { w.over = true; w.told.fault = fault; self.start_over(fault.unwrap_or(LATE_AFTER)); }
+    }
+    /// Changes to the trust of an answer with penalties, and back.
+    fn other_trust(&mut self, w: &mut Writing) {
+        let t = &mut **w.trust.get_or_insert_with(|| Box::new((self.trust, self.pace[1], self.rest)));
+        std::mem::swap(&mut self.trust, &mut t.0);
+        std::mem::swap(&mut self.pace[1], &mut t.1);
+        std::mem::swap(&mut self.rest, &mut t.2);
     }
     /// Writes the penalty lists of the next pass: for each position as if the guesses before it were right. If one is not,
     /// nothing drawn after it counts anyway.
@@ -1898,7 +1910,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let free: Vec<usize> = (0..self.chats.len()).filter(|i| !busy.contains(i)).collect();
         let kept = |e: &Engine, i: usize| { let (t, m) = e.chat(i); if t.is_empty() { 0 } else { Self::keeps(t, m.iter().map(|m| m.pos), ids) } };
         // the slot whose chat goes on here, or an empty one, or the one that has been idle longest
-        let on = free.iter().copied().filter(|&i| { let k = kept(self, i); k > 0 && k >= self.chat(i).0.len() / 4 * 3 }).max_by_key(|&i| kept(self, i));
+        // A prompt that has all of a chat's last one goes on with it, however long the answer was: thoughts are not in the next prompt.
+        let on = free.iter().copied().filter(|&i| { let (k, (t, m)) = (kept(self, i), self.chat(i)); k > 0 && (k >= t.len() / 4 * 3 || m.last().is_some_and(|m| m.pos == k)) }).max_by_key(|&i| kept(self, i));
         let i = on.or_else(|| free.iter().copied().find(|&i| self.chat(i).0.is_empty())).or_else(|| free.iter().copied().min_by_key(|&i| self.chats[i].used))?;
         self.select(i);
         if on.is_none() && !self.tokens.is_empty() { self.empty(i); }
@@ -2004,6 +2017,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         for p in &pens[..most] { self.chats[p.slot].wrote = self.clock; }
         self.together(&mut pens[..most], TURN);
     }
+    /// Whether a guess that was refused would have been right.
+    fn judge(&mut self, i: usize, sure: f32, right: bool) { let r = &mut self.trust[i][bin(sure)]; *r += 0.03 * (right as u32 as f32 - *r); }
     /// What the present chat probably goes on with: tokens, the draft head's confidence if they are its, and the guess from the text.
     /// `way`: see Pays.
     fn guesses(&mut self, input: u32, room: usize, sp: &Sampling, way: usize) -> (Vec<u32>, Vec<f32>, Vec<u32>) {
@@ -2015,9 +2030,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             return (text.clone(), vec![], text);
         }
         if !m_draft || self.last_n == 0 || room == 0 || way == 0 { return (vec![], vec![], text); }
-        let (luck, at) = (if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 }, self.tokens.len());
-        let (_, mut g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(sp.seed, at + i))));
-        if way == 1 { let sure = (0..g.len()).take_while(|&i| self.trust[i][bin(g[i].1)] >= SURE).count(); g.truncate(sure); }
+        let at = self.tokens.len();
+        let (_, mut g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (sp, std::array::from_fn(|i| uniform(sp.seed, at + i))));
+        if way == 1 { let sure = (0..g.len()).take_while(|&i| self.trust[i][bin(g[i].1)] >= SURE).count(); if sure < g.len() { self.refused = None; } g.truncate(sure); }
         if self.m.all() > MOE * EXPERTS {
             let mut c = self.svc.cache.lock().unwrap();
             for i in 0..g.len() { for e in unsafe { std::ptr::read_volatile(&(*(self.mails as *const u8).add((MOE * VT + i) * MAIL).cast::<Mail>()).ids) } { c.0.drafted(e as usize, self.opt.memory); } }
@@ -2053,14 +2068,17 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let mut news = 0;
             let spare = self.widest() - n_chats;
             let mut rows = Rows { n: 0, first: vec![0], from: vec![], to: std::array::from_fn(|r| free.get(r).map_or(0, |&f| self.state[f])), kv: [0; VT], pos: [0; VT], past: [0; VT], shift: [0; VT] };
-            let mut said = vec![];
+            let (mut said, mut refused) = (vec![], vec![]);
             self.now(&[]);
             for j in 0..n_chats {
-                let (i, w) = (who[j], &work[j]);
+                let (i, w) = (who[j], &mut work[j]);
                 let room = (spare / n_chats + ((j + turn) % n_chats < spare % n_chats) as usize).min(w.left - 1);
                 (self.cur, self.ids_at) = (i, 16 + j * VT);
                 self.exchange();
+                if w.repeats.is_some() { self.other_trust(w); }
                 let g = self.guesses(w.input, room, &w.sp, way);
+                if w.repeats.is_some() { self.other_trust(w); }
+                refused.push(self.refused.take());
                 self.now_too(&[&[w.input], &g.0[..]].concat());
                 self.exchange();
                 let (c, r0) = (&self.chats[i], rows.n);
@@ -2134,9 +2152,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 news += used;
                 let at_draft = self.for_draft();
                 let c = &mut self.chats[i];
-                std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state);
+                if !ONE_STATE { std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state); }
                 (c.last_h, c.last_n) = (at_draft + (r0 * SHOWN) as Ptr, used);
-                for i in 0..sure.len().min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
+                let trust = match &mut w.trust { Some(t) if w.repeats.is_some() => &mut t.0, _ => &mut self.trust };
+                for i in 0..sure.len().min(used) { let r = &mut trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
+                if let Some((tok, sure)) = refused[j] { if used == n && !w.over { let r = &mut trust[n - 1][bin(sure)]; *r += 0.03 * ((tok == w.input) as u32 as f32 - *r); } }
                 let news: Vec<u32> = c.tokens[at.min(c.tokens.len())..].iter().copied().chain(std::iter::once(w.input)).collect();
                 c.look.learn(text, &news);
                 w.over |= c.tokens.len() + VT >= self.max_ctx();
@@ -2487,7 +2507,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // a chunk also ends where a checkpoint is wanted
             let (now, end) = (self.tokens.len(), self.tokens.len() + ids.len() - at);
             let split = self.splits.iter().copied().filter(|&s| s >= now + 512 && s < end).min().map(|s| s - now);
-            let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
+            let t = self.uncut(now, (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX)));
             self.ring_of(PARTS); // gives the borrowed slots back first: the room for this chunk may come out of them
             self.prompt_room(t);
             // at most an eighth of the experts in VRAM, and no more than a layer streams
@@ -3400,6 +3420,9 @@ mod tests {
             let (plan, _) = p(1 << 16, 1 << 30, 0, 16384, 1 << 30, block, idx, name).unwrap();
             assert_eq!(plan.spill_blocks, want, "{name}");
         }
+        // Gemma 4 has no index; a model that cannot stream has no blocks
+        assert_eq!(p(1 << 16, 1 << 30, 4, 4096, 1 << 30, 80 << 20, 0, "f16").unwrap().0.spill_blocks, 12);
+        assert!(p(1 << 16, 1 << 30, 4, 4096, 1 << 30, 0, 0, "f16").is_err());
         // NemoChonk: 32 MiB vertex blocks with its 8 MiB indexer stack.
         let nemo = |spill, window, arena| p(1 << 16, spill, window, 16384, arena, 32 << 20, 8 << 20, "f16");
         assert!(nemo((32 << 20) - 1, 0, 1 << 30).is_err());

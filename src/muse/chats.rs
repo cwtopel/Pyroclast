@@ -32,13 +32,13 @@ impl Chat {
 /// Whether the draft model pays in passes of so many chats: it takes 4 ms for each of them, and they share the rows. Depends on the texts
 /// and on the card, so it is measured: tokens and milliseconds of the latest passes without (0) and with it (1).
 #[derive(Clone, Copy)]
-pub(super) struct Pays { sums: [(f32, f32); 2], round: u32, known: bool }
+pub(crate) struct Pays { sums: [(f32, f32); 2], round: u32, known: bool }
 impl Pays {
-    pub(super) fn new(chats: usize) -> Pays { let k = 20.0; Pays { sums: if chats <= WIDEST / 2 { [(k * 0.9, k), (k, k)] } else { [(k, k), (k * 0.9, k)] }, round: 0, known: false } }
+    pub(crate) fn new(chats: usize) -> Pays { let k = 20.0; Pays { sums: if chats <= WIDEST / 2 { [(k * 0.9, k), (k, k)] } else { [(k, k), (k * 0.9, k)] }, round: 0, known: false } }
     fn best(&self) -> usize { (self.sums[1].0 / self.sums[1].1 > self.sums[0].0 / self.sums[0].1) as usize }
     /// The way for the next pass: the better one, and now and then the other for a few passes, to see whether that is still so.
-    fn next(&mut self) -> usize { self.round += 1; if matches!(self.round % 160, 20..=25) { 1 - self.best() } else { self.best() } }
-    fn learn(&mut self, way: usize, tokens: usize, ms: f32) {
+    pub(crate) fn next(&mut self) -> usize { self.round += 1; if matches!(self.round % 160, 20..=25) { 1 - self.best() } else { self.best() } }
+    pub(crate) fn learn(&mut self, way: usize, tokens: usize, ms: f32) {
         if !std::mem::replace(&mut self.known, true) { let k = ms / tokens as f32; for x in &mut self.sums { x.1 *= k; } }
         let x = &mut self.sums[way];
         *x = (x.0 * 0.98 + tokens as f32, x.1 * 0.98 + ms);
@@ -51,7 +51,7 @@ pub(super) struct Part { slot: usize, base: usize, at: usize, pos: usize, n: usi
 pub(super) struct JointKernels { prep: Kernel, flash: Kernel, sum: Kernel, sum_back: Kernel }
 impl JointKernels { pub(super) fn new(m: &Module) -> JointKernels { JointKernels { prep: m.get("j_prep"), flash: m.get("j_flash"), sum: m.get("j_sum"), sum_back: m.get("j_sum_back") } } }
 
-fn same_draw(a: &Sampling, b: &Sampling) -> bool { (a.temp, a.top_p, a.min_p, a.top_k, a.penalty.repeat) == (b.temp, b.top_p, b.min_p, b.top_k, b.penalty.repeat) }
+pub(crate) fn same_draw(a: &Sampling, b: &Sampling) -> bool { (a.temp, a.top_p, a.min_p, a.top_k, a.penalty.repeat) == (b.temp, b.top_p, b.min_p, b.top_k, b.penalty.repeat) }
 fn stretch(n: usize) -> usize { n.next_multiple_of(STEP) }
 
 impl Engine {
@@ -257,7 +257,8 @@ impl Engine {
         if !busy.is_empty() && taken + need > self.ctx { return None; }
         let free: Vec<usize> = (0..self.chats.len()).filter(|i| !busy.contains(i)).collect();
         // the slot whose chat goes on here, or an empty one, or the one that has been idle longest
-        let on = free.iter().copied().filter(|&i| { let k = self.keeps(i, ids); k > 0 && k >= self.chat(i).0.len() / 4 * 3 }).max_by_key(|&i| self.keeps(i, ids));
+        // A prompt that has all of a chat's last one goes on with it, however long the answer was: thoughts are not in the next prompt.
+        let on = free.iter().copied().filter(|&i| { let (k, (t, m, _)) = (self.keeps(i, ids), self.chat(i)); k > 0 && (k >= t.len() / 4 * 3 || m.last().is_some_and(|m| k >= m.pos)) }).max_by_key(|&i| self.keeps(i, ids));
         let i = on.or_else(|| free.iter().copied().find(|&i| self.chat(i).0.is_empty())).or_else(|| free.iter().copied().min_by_key(|&i| self.chats[i].used))?;
         // it may also be longer than what goes on from it, and too long for the room there is: then only the part that fits comes back
         if !self.chat(i).0.is_empty() && (on.is_none() || taken + self.wants(i) > self.ctx) { self.empty(i); }

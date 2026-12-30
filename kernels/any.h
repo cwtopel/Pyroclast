@@ -229,7 +229,11 @@ DEV constexpr int any_tile(i64 rows, i64 r) { return rows % 256 == 0 || rows - (
 // Which rows a tile of `gemm` takes: rows r0 + r of the matrix a, which has `rows` rows of K columns. With TWO every 64 rows of the tile
 // are 32 of a's and the same 32 of b's. TILES: the matrices lie in the experts' tiles, else row after row.
 template <bool TWO, bool TILES> struct AnyRows {
+#ifdef ANY_WIDE
+    static constexpr bool wide = true;                     // Gemma's experts may have 16 bits too
+#else
     static constexpr bool wide = !TILES;                   // an expert that comes and goes never has 16 bits
+#endif
     AnyM a, b; i64 rows; int K, r0;
     __attribute__((device, always_inline)) int f(int r) const { return TWO && (r >> 5 & 1) ? b.f : a.f; } // the same for all of a wave
     template <int F> __attribute__((device, always_inline)) void fill(int r, int c, f16x8 (&e)[4]) const {
@@ -307,6 +311,32 @@ template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void til
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) { const f32 v = lane_sum<2>(acc[r]); if (sub == 0) part[wave][(first + r) * 16 + row] = v; }
 }
+#ifdef ANY_WIDE
+// `tile_rows` for bf16.
+template <int K, int NW, int ROWS, bool TWO> DEV void tile_wide(const u8* a, const u8* b, i64 rows, const f32* x, int r0, int first, f32 (&part)[NW][64]) {
+    constexpr int STEPS = K / 64 / NW, PER = TWO ? ROWS / 2 : ROWS;
+    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64, high = any_tile(rows, r0);
+    f32 acc[4] = {0, 0, 0, 0};
+#pragma unroll 1
+    for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
+        const int at = (tile + st * high * 64) / 32 + row * 2 + sub;
+        const f32x4* xp = (const f32x4*)(x + st * 64 + sub * 32);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const f32x4 u = xp[i * 2], v = xp[i * 2 + 1];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const u32x4 q = ((const u32x4*)(r < PER ? a : b))[(at + r % PER * 32) * 4 + i];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { const f32 p = j < 2 ? u[j * 2] : v[j * 2 - 4], s = j < 2 ? u[j * 2 + 1] : v[j * 2 - 3]; acc[r] = __builtin_fmaf(as_f32(q[j] << 16), p, acc[r]); acc[r] = __builtin_fmaf(as_f32(q[j] & 0xFFFF0000u), s, acc[r]); }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) { const f32 v = lane_sum<2>(acc[r]); if (sub == 0) part[wave][(first + r) * 16 + row] = v; }
+}
+#endif
 // Gate and up of one format are read side by side, and so are the pairs below, which are all that a hundred files had. Any other pair:
 // one after the other, with the same results.
 #define ANY_PAIRS(M) M(A_Q6K, A_Q80) M(A_Q4K, A_Q6K) M(A_Q5K, A_Q80) M(A_Q4K, A_Q5K) M(A_IQ4XS, A_Q5K)
@@ -314,6 +344,10 @@ template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void til
 // Then fin(sum) with the results sum(row).
 template <int K, int NW, i64 N, bool TWO, class Fin> DEV void tile_any(AnyM a, AnyM b, const f32* x, int r0, Fin fin) {
     LDS f32 part[NW][64];
+#ifdef ANY_WIDE
+    if (a.f == A_BF16) tile_wide<K, NW, 4, TWO>(a.w, b.w, N / K, x, r0, 0, part);
+    else
+#endif
     if constexpr (!TWO) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, false>(a.w, a.w, x, r0, 0, part); });
     else if (a.f == b.f) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part); });
     else switch (a.f | b.f << 5) {

@@ -384,8 +384,9 @@ impl Engine {
     }
     /// Guesses the tokens after `input`, all in one go, and keeps as many as are likely enough to be right together.
     /// Returns where the pass finds [input, guesses], and the guesses with the guesser's own confidence.
-    /// `luck`: what one divides the scores by, or 0 if the model's own draw is another; and the random number of each position's draw.
-    fn draft(&mut self, input: u32, most: usize, luck: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+    /// `luck`: how the model draws, and the random number of each position's draw. The guesser can use them where the draw simply adds a number to every score.
+    fn draft(&mut self, input: u32, most: usize, luck: (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+        let luck = (if draw_mode(luck.0) == 2 { 1.0 / luck.0.temp } else { 0.0 }, luck.1);
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
         self.stamp("drawing, and between passes");
@@ -437,6 +438,8 @@ impl Engine {
         }
         (gid, out)
     }
+    /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
+    fn uncut(&self, _: usize, t: usize) -> usize { t }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}

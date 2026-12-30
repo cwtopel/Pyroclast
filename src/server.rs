@@ -24,7 +24,7 @@ fn model_details(sh: &Shared) -> String {
     let input = if sh.sees.load(SeqCst) { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
 }
-const KINDS: [(Family, &str); 4] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek")];
+const KINDS: [(Family, &str); 5] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek"), (Family::Gemma, "gemma")];
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -422,6 +422,7 @@ impl Talk {
             Family::Qwen => Answer::qwen(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think) && !job.begun.contains(&tk.c.think_end)),
             Family::Muse => Answer::muse(&job.start, stops, job.one_call, tools, schemas, crate::muse::chat::within(&job.ids)),
             Family::DeepSeek => Answer::deepseek(&job.start, stops, job.one_call, tools, schemas, job.ids.last() == Some(&tk.c.think)),
+            Family::Gemma => Answer::gemma(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think)),
             Family::Tekken => Answer::new(&job.start, stops, job.one_call, tools),
         };
         Talk { pace: Pace::new(progress, Instant::now()), a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
@@ -764,7 +765,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
             let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
             // some models have line breaks after these marks, so what the chat code has begun counts as well
             let (thought, over) = (p.begun.contains(&tk.c.think), p.begun.contains(&tk.c.think_end));
-            let r = Rules::new(schema.as_ref(), words, !over && !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
+            let r = Rules::new(schema.as_ref(), words, !over && !p.ids.ends_with(&[tk.c.think, tk.c.think_end]) && (tk.family != Family::Gemma || p.ids.last() != Some(&tk.c.think_end)), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
             Some(if thought && !over || p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
         }
         _ => None,
@@ -985,7 +986,7 @@ mod tests {
     fn words_are_drawn_as_recommended() {
         use super::{sampling, Family, J};
         let ask = |b: &str, f, thinks| { let s = sampling(&J::parse(b).unwrap(), f, thinks).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
-        for (f, thinks, want) in [(Family::Tekken, true, (0.7, 0.95, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0))] {
+        for (f, thinks, want) in [(Family::Tekken, true, (0.7, 0.95, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0)), (Family::Gemma, true, (1.0, 0.95, 0.0, 64))] {
             assert_eq!(ask("{}", f, thinks), want);
             assert_eq!(ask(r#"{"temperature": null, "top_p": null}"#, f, thinks), want);
             assert_eq!(ask(r#"{"temperature": 0.25, "top_p": 0.5, "min_p": 0.125, "top_k": 7}"#, f, thinks), (0.25, 0.5, 0.125, 7));

@@ -14,6 +14,8 @@ pub const AH: usize = 16; // query heads of 256
 pub const HV: usize = 32; // value heads of a linear attention, of 128
 pub const HG: u32 = 64; // threads of a group that multiplies a matrix with H columns
 pub const JOIN: &str = "d_mulq_4096"; // the kernel for the draft head's input, two times H
+pub const GELU: bool = false; // Gemma's experts have it instead of silu
+pub const PIECES: usize = 16; // pieces of an expert's second half on the processor
 pub const FIRST: usize = 16; // pieces of an expert's first half on the processor, whole blocks of 32 rows each
 /// kq.rs: microseconds a thread pool needs for one expert from RAM, and for one token of one expert; and what `time_cpu` finds on the same PC.
 pub const KQ_COST: (f64, f64) = (45.0, 2.8);

@@ -3,6 +3,7 @@ mod cpu;
 #[allow(dead_code)] // not wired in yet
 mod deepseek;
 mod fetch;
+mod gemma;
 mod gguf;
 mod grammar;
 mod habit;
@@ -37,7 +38,7 @@ use std::time::Instant;
 
 /// From Cargo.toml. CHANGELOG.md says what each version brought.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
+const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B or Gemma 4 (31B, 26B-A4B) on this PC, with one Radeon (RDNA 2, 3 or 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
                  [--slots 1]                                        chats at once; more requests than that wait in line
@@ -63,14 +64,15 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|gemma-31b|gemma-26b-qat|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, 15 for Gemma 31B, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
         --threads N (default: the processor's cores, at most 16; more only if there are more cores)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
-        --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
+        --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse and Gemma: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
+        --picture-tokens 70|140|280|560|1120 (Gemma: how closely it looks at a picture, default 280)
 Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: values for each model, see docs/USAGE.md; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
@@ -111,6 +113,10 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "muse-3bit" => ("Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
         "muse-ora" => ("Muse-Glimmer-1.5-30B-Ora-3.1bpw", "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf"),
         "deepseek" => ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf"),
+        "gemma-26b-qat" => ("gemma-4-26B-A4B-it-qat-GGUF", "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"),
+        "gemma-26b" => ("gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf"),
+        "gemma-26b-8bit" => ("gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"),
+        "gemma-31b" => ("gemma-4-31B-it-GGUF", "gemma-4-31B-it-Q4_K_S.gguf"),
         m => return Ok(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -122,12 +128,22 @@ fn gpu_wanted(a: &Args) -> Result<Option<usize>, String> { a.str("gpu").map(|_| 
 
 /// What the model is by its header, which is read once, and whether it is Qwen3.8-Flash-Next. A finetune's name need not tell.
 fn family_guess(a: &Args) -> (tok::Family, bool) {
-    static SEEN: std::sync::OnceLock<Option<(tok::Family, bool)>> = std::sync::OnceLock::new();
-    if let Some(f) = SEEN.get_or_init(|| { let g = gguf::Gguf::open(&model_dir(a).ok()?).ok()?; Some((tok::Family::of(&g), is_next(&g))) }) { return *f; }
+    // file by file: the page asks about every model there is, not only about the one that runs
+    static SEEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, (tok::Family, bool)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    if let Ok(m) = model_dir(a) {
+        let known = SEEN.lock().unwrap().get(&m).copied();
+        if let Some(f) = known.or_else(|| gguf::Gguf::open(&m).ok().map(|g| (tok::Family::of(&g), is_next(&g)))) { SEEN.lock().unwrap().insert(m, f); return f; }
+    }
     let m = model_dir(a).map_or(String::new(), |m| m.to_string_lossy().to_lowercase());
     (if m.contains("qwen") { tok::Family::Qwen } else if m.contains("muse") { tok::Family::Muse } else if m.contains("deepseek") { tok::Family::DeepSeek } else { tok::Family::Tekken }, m.contains("flash-next"))
 }
-
+/// --picture-tokens N: how closely Gemma 4 looks at a picture.
+fn picture_tokens(a: &Args) -> Result<(), String> {
+    let n = a.num("picture-tokens", 280usize)?;
+    if !picture::GEMMA_SIZES.contains(&n) { return Err(format!("--picture-tokens {n}: Gemma 4 knows {}", picture::GEMMA_SIZES.map(|x| x.to_string()).join(", "))); }
+    picture::GEMMA_TOKENS.store(n, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
 /// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 and Muse mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
 fn eyes_file(a: &Args) -> Option<PathBuf> {
     match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
@@ -141,6 +157,11 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     let near = |kind: picture::Kind, wide: i64| gguf::draft_near(&dir, is, |g| picture::Kind::of(g) == Some(kind) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide));
     let (family, next) = family_guess(a);
     if family == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
+    if family == tok::Family::Gemma {
+        let wide = gguf::Gguf::open(&model_dir(a).ok()?).ok()?.int("gemma4.embedding_length")?;
+        let of = |f: PathBuf| gguf::Gguf::open(&f).is_ok_and(|g| g.int("clip.vision.projection_dim") == Some(wide)).then_some(f);
+        return find(dir.clone(), picture::Kind::Gemma).and_then(of).or_else(|| near(picture::Kind::Gemma, wide));
+    }
     if family == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)).or_else(|| near(picture::Kind::Qwen, if next { flash::model::H } else { qwen4::model::H } as i64)); }
     if family == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
@@ -217,6 +238,10 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
 /// --ple: Qwen4's n-gram table from a file of its own, with its scale if it has one.
 fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(std::path::Path::new(file), "per_layer_token_embd.weight", "per_layer_token_embd.scale") }
 
+/// Gemma's draft model lies next to it or to its like: mtp-*.gguf.
+fn gemma_draft(a: &Args, g: &gguf::Gguf, wide: usize) -> Option<PathBuf> {
+    match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d| gemma::draft::Draft::fits(d, wide))) }
+}
 /// Says so if a draft model lies in another folder than the model's, `dir`.
 fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
 
@@ -266,13 +291,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let others = win::of_card(&before, gpu.luid, &gpu.pci).unwrap_or(2.0);
     let card = a.num("card", 1024.0f64)?.min(hip::mem_info().1 as f64 / (1u64 << 30) as f64);
     // (least reserve, what stays free besides the other programs' share): cards with little VRAM cannot spare as much
-    // Muse takes all its VRAM at the start and fetches nothing later: the driver's share and a little are enough
-    let (least, more) = if tk.family == tok::Family::Muse { (3.0, 1.25) } else if card > 19.0 { (4.0, 2.0) } else if card > 14.0 { (2.5, 2.0) } else { (1.5, 1.25) };
+    // Muse and the dense Gemma take all their VRAM at the start and fetch nothing later: the driver's share and a little are enough
+    let dense = tk.family == tok::Family::Muse || tk.family == tok::Family::Gemma && gemma::dense::model::Model::known(&g);
+    let (least, more) = if dense { (3.0, 1.25) } else if card > 19.0 { (4.0, 2.0) } else if card > 14.0 { (2.5, 2.0) } else { (1.5, 1.25) };
     let reserve = a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))?;
     eprintln!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
     let mut drafts: Vec<PathBuf> = vec![]; // Muse keeps what its draft model has seen of a chat
     let mut paced = "Ryzen 9 9950X3D"; // whose times the processor's are compared with
-    enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), F(flash::model::Model), M(muse::model::Model, Option<muse::draft::Draft>), D(deepseek::model::Model) }
+    enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), F(flash::model::Model), M(muse::model::Model, Option<muse::draft::Draft>), D(deepseek::model::Model), G(gemma::dense::model::Model, Option<gemma::draft::Draft>), X(gemma::moe::model::Model) }
 
     let (m, vram, dg) = if tk.family == tok::Family::Muse {
         // the draft model lies next to the model: dflash-*.gguf or *-dflash.gguf
@@ -282,6 +308,17 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::M(m, d), v, None)
+    } else if tk.family == tok::Family::Gemma && gemma::moe::model::Model::known(&g) {
+        let dg = gemma_draft(a, &g, gemma::moe::model::H).map(|f| gguf::Gguf::open_draft(&f)).transpose()?;
+        let m = gemma::moe::model::Model::load(&g, dg.as_ref(), 16)?;
+        let v = m.vram;
+        paced = "Ryzen 7 5800X3D";
+        (Loaded::X(m), v, None)
+    } else if tk.family == tok::Family::Gemma {
+        let m = gemma::dense::model::Model::load(&g, 16)?;
+        let d = gemma_draft(a, &g, gemma::dense::model::H).map(|f| gemma::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, gemma::dense::model::H, gemma::dense::model::HEADS, 16)).transpose()?;
+        let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
+        (Loaded::G(m, d), v, None)
     } else if deepseek {
         // the guesser lies next to the model: dspark-*.gguf
         let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("dspark-") && n.ends_with(".gguf") }))) };
@@ -326,7 +363,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         }
     }
     *keep::FILES.lock().unwrap() = files;
-    let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host };
+    let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host, Loaded::G(..) => 0, Loaded::X(m) => m.host };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
     // Swaps per batch. Where half of the experts are missing and cheap to fetch, more of them fill the card sooner: 8-bit Qwen4 passes are
@@ -336,12 +373,13 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let kv_spill_gib = a.num("kv-spill", 0.0f64)?;
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
+    let alone = matches!(m, Loaded::G(..) | Loaded::X(_));
     let asked = a.str("threads").map(|_| a.num("threads", 16usize)).transpose()?;
     let threads = threads_for(cpu::cores().len(), asked);
     if let Some(n) = asked.filter(|&n| n > threads) { eprintln!("  --threads {n} is more than this processor can use: it gets {threads}"); }
     let opt = Options { ssd, ram, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
-        chunk: a.num("chunk", 16384usize)?.clamp(256, 32768).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
-        swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
+        chunk: a.num("chunk", 16384usize)?.clamp(256, if alone { 16384 } else { 32768 }).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
+        swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else if matches!(m, Loaded::G(..)) { gemma::draft::MOST } else { 3 })?, copy: a.num("copy", if dense { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
@@ -360,7 +398,9 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         };
         Box::new(muse::engine::Engine::new(m, d, opt, lora)?)
     }
-    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
+    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?),
+    Loaded::G(m, d) => Box::new(gemma::dense::engine::Engine::new(m, d, opt)?),
+    Loaded::X(m) => Box::new(gemma::moe::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
     pins::ready();
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
@@ -368,8 +408,8 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if a.str("chunk").is_some() && e.opt().chunk < chunk { eprintln!("  --chunk {chunk}: {} is used, the most this model and the free graphics memory allow", e.opt().chunk); }
     let (wish, most) = (e.opt().ctx, e.max_ctx());
     if a.str("ctx").is_some() && e.all_experts() > 0 && most < wish { eprintln!("  --ctx {wish}: {most} is the longest chat possible here; a smaller --reserve leaves more room"); }
-    if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }
     if e.opt().kv != run::Kv::F16 { eprintln!("  --kv {}: keys and values of the context in {} bits, which is not exact: answers can differ from those with f16", e.opt().kv.name(), e.opt().kv.bits()); }
+    if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }
     eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie());
     if let Some((read, count)) = e.opt().cpu_pace.filter(|&p| p != (1.0, 1.0)) { eprintln!("  reading prompts: this processor takes {read:.1} times as long as a {paced} to fetch an expert from RAM, {count:.1} times to calculate, and gets less to do"); }
     Ok((e, tk))
@@ -385,7 +425,7 @@ fn report(e: &dyn Engine, before: Stats, n: usize, secs: f64) -> String {
         + &guesses
 }
 
-/// One question to Muse, DeepSeek or Qwen3.8-Flash-Next.
+/// One question to Muse, DeepSeek, Gemma or Qwen3.8-Flash-Next.
 fn ask(tk: &tok::Tokenizer, system: Option<&str>, effort: &str, text: &str, picture: Option<std::sync::Arc<picture::Picture>>) -> Result<prompt::Prompt, String> {
     let m = |r: &str, t: &str| format!("{{\"role\":\"{r}\",\"content\":{}}}", json::q(t));
     let user = if picture.is_some() { format!("{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"image\":\"\"}},{}]}}", json::q(text)) } else { m("user", text) };
@@ -400,8 +440,8 @@ fn chat(a: &Args) -> Result<(), String> {
     let (mut e, tk) = load(a)?;
     let (temp, top_p, min_p, top_k) = prompt::advised(tk.family, !matches!(a.str("effort"), Some("none" | "off")));
     (sp.temp, sp.top_p, sp.min_p, sp.top_k) = (a.num("temp", temp as f32)?, a.num("top-p", top_p as f32)?, a.num("min-p", min_p as f32)?, a.num("top-k", top_k as i32)?);
-    let ids = if tk.family == tok::Family::Muse {
-        let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Muse, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
+    let ids = if matches!(tk.family, tok::Family::Muse | tok::Family::Gemma) {
+        let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::for_model(tk.family), 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("xhigh"), &text, pic)?;
         if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }
         q.ids
@@ -446,7 +486,7 @@ fn chat(a: &Args) -> Result<(), String> {
     e.generate(*ids.last().unwrap(), a.num("n", 2048)?, &sp, None, &mut |id| {
         if n == 0 { first = t.elapsed().as_secs_f64(); }
         n += 1;
-        if id == tk.c.eos { return false; }
+        if tk.over(id) { return false; }
         let mut o = std::io::stdout().lock();
         let _ = o.write_all(tk.bytes(id));
         let _ = o.flush();
@@ -721,7 +761,7 @@ fn tune(a: &Args) -> Result<(), String> {
         match what { "bar" => e.opt().bar = x, "memory" => e.set_memory(x), "swaps" => e.opt().swaps = x as usize, "guess" => e.opt().guess = x as usize, "copy" => e.opt().copy = x as usize, _ => return Err(format!("--set {what}: unknown setting")) }
         let (mut line, mut all, mut spent, start) = (String::new(), 0.0, 0.0, e.stats());
         for (i, c) in CHATS.iter().enumerate() {
-            let ids = if tk.next || matches!(tk.family, tok::Family::Muse | tok::Family::DeepSeek) { ask(&tk, None, "low", c, None)?.ids } else if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
+            let ids = if tk.next || matches!(tk.family, tok::Family::Muse | tok::Family::DeepSeek | tok::Family::Gemma) { ask(&tk, None, "low", c, None)?.ids } else if tk.family == tok::Family::Qwen { prompt::qwen_chat(&tk, None, "low", c, None)?.0 } else {
                 let mut ids = vec![tok::BOS, tok::SETTINGS];
                 ids.extend(tk.encode("{\"reasoning_effort\": \"low\"}"));
                 ids.extend([tok::SETTINGS_END, tok::INST]);
@@ -835,7 +875,7 @@ fn validate_progress_interval() {
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) { return println!("pyroclast {VERSION}"); }
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) { return println!("{USAGE}"); }
-    let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
+    let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| { picture_tokens(&a)?; Ok(a) }).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
         Some("serve") => serve(&a),
@@ -876,6 +916,7 @@ fn main() {
         Some("nv-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::nv_test() }
         Some("deepseek-test") => { hip::init(gpu_wanted(&a)?)?; deepseek::test::run() }
         Some("mix-test") => { hip::init(gpu_wanted(&a)?)?; if a.pos.get(1).is_some_and(|x| x == "speed") { muse::test::speed(a.pos.get(2).map(|x| x.as_str())) } else { muse::test::run(a.pos.get(1).map(|x| x.as_str())) } }
+        Some("gemma-test") => { hip::init(gpu_wanted(&a)?)?; gemma::test::run(a.pos.get(1).map(|x| x.as_str()), a.str("kernels"), a.str("shape")) }
         Some("iq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::iq_test()?; nemochonk::engine::iq_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; here!(gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37))) }
         Some("tokens") => {

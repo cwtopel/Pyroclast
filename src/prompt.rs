@@ -111,7 +111,7 @@ pub fn advised(family: tok::Family, thinks: bool) -> (f64, f64, f64, f64) {
         tok::Family::Tekken => (0.7, 0.95, 0.005, 0.0), // Mistral says 1.0 and 1.0, but then fewer guesses are right, and it writes 8% slower (#154)
         tok::Family::Qwen if thinks => (1.0, 0.95, 0.0, 20.0),
         tok::Family::Qwen => (0.7, 0.8, 0.0, 20.0),
-        tok::Family::Muse => (1.0, 0.95, 0.0, 64.0),
+        tok::Family::Muse | tok::Family::Gemma => (1.0, 0.95, 0.0, 64.0),
         tok::Family::DeepSeek => (1.0, 1.0, 0.0, 0.0),
     }
 }
@@ -134,7 +134,7 @@ pub fn thoughts_open(body: &J) -> bool {
 pub fn thoughts_until(max: usize) -> usize { max.saturating_sub((max / 4).clamp(64, 1024)) }
 
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
-    match tk.family { tok::Family::Qwen if tk.next => return crate::flash::chat::build(body, tk, memory, look), tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), tok::Family::DeepSeek => return crate::deepseek::chat::build(body, tk, memory, look), tok::Family::Tekken => {} }
+    match tk.family { tok::Family::Qwen if tk.next => return crate::flash::chat::build(body, tk, memory, look), tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), tok::Family::DeepSeek => return crate::deepseek::chat::build(body, tk, memory, look), tok::Family::Gemma => return crate::gemma::chat::build(body, tk, memory, look), tok::Family::Tekken => {} }
     let mut base = 0;
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
@@ -276,14 +276,15 @@ enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to t
 pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args: String, stops: Vec<String>, one_call: bool, tools: Vec<String>, pub calls: usize, /// for Qwen4's and Muse's answers: what the tools take
     qwen: Option<Vec<(String, J)>>, /// Muse: whether thoughts and text have been handed out
     muse: Option<(bool, bool)>, /// an answer of DeepSeek
-    deep: bool, /// nothing but white space since the thoughts or the last call
+    deep: bool, /// one of Gemma
+    gemma: bool, /// nothing but white space since the thoughts or the last call
     fresh: bool, /// the model ended the answer itself
     pub ended: bool }
 
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, deep: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, deep: false, gemma: false, fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -298,6 +299,30 @@ impl Answer {
     /// An answer of DeepSeek. `think`: it begins in the middle of a thought.
     pub fn deepseek(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
         Answer { args: crate::deepseek::chat::begin(start), deep: true, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
+    }
+    /// An answer of Gemma. `think`: it begins in the middle of a thought.
+    pub fn gemma(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
+        Answer { args: crate::gemma::chat::begin(start), gemma: true, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
+    }
+    /// A control token of Gemma. A thought is a channel, whose name stands in its first line.
+    fn gemma_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
+        use tok::gemma::*;
+        if !self.rest(out) { return false; }
+        match id {
+            QUOTE => return if self.mode == Mode::Tags { self.args.push(crate::gemma::chat::MARK); true } else { self.add("<|\"|>", out) },
+            CHANNEL => { self.end_call(out, true); self.name.clear(); self.mode = Mode::Name; }
+            CHANNEL_END => { self.end_call(out, true); (self.mode, self.fresh) = (Mode::Text, true); }
+            CALL => {
+                self.end_call(out, true);
+                if self.one_call && self.calls > 0 { return false; }
+                self.mode = Mode::Tags;
+            }
+            CALL_END => { self.end_call(out, true); self.fresh = true; }
+            // where the results of its calls belong, it waits for them
+            TURN_END | EOS | RESULT | TURN | BEGIN => { self.end_call(out, true); self.ended = matches!(id, TURN_END | RESULT); return false; }
+            _ => {}
+        }
+        true
     }
     /// A control token of DeepSeek. The tags of its calls are text with a token of their own in it: "<", the token, " calls>".
     fn deep_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
@@ -355,6 +380,7 @@ impl Answer {
             return self.add(&s, out);
         }
         if self.deep { return self.deep_token(id, out); }
+        if self.gemma { return self.gemma_token(id, out); }
         if !self.rest(out) { return false; }
         if self.muse.is_some() { return self.turn(id, out); }
         if self.qwen.is_some() {
@@ -393,6 +419,13 @@ impl Answer {
         if let Some(m) = &mut self.muse { match self.mode { Mode::Think => m.0 = true, Mode::Text => m.1 = true, _ => {} } }
         match self.mode {
             Mode::Think => out.push(Piece::Think(s.into())),
+            Mode::Name if self.gemma => {
+                self.name.push_str(s);
+                let Some(at) = self.name.find('\n') else { return true };
+                let rest = self.name.split_off(at + 1);
+                self.mode = if self.name.trim() == "thought" { Mode::Think } else { Mode::Text };
+                return self.add(&rest, out);
+            }
             Mode::Name => self.name.push_str(s),
             Mode::Args | Mode::Tags => {
                 self.args.push_str(s);
@@ -440,10 +473,11 @@ impl Answer {
                 for (name, args) in crate::deepseek::chat::calls(&raw, self.qwen.as_deref().unwrap_or(&[]), whole).into_iter().take(one) { self.calls += 1; out.push(Piece::Call { name, args }); }
                 return;
             }
+            if self.gemma { if let Some((name, args)) = crate::gemma::chat::call(&raw, self.qwen.as_deref().unwrap_or(&[]), whole) { self.calls += 1; out.push(Piece::Call { name, args }); } return; }
             if let Some((name, args)) = crate::qwen4::chat::call(&raw, self.qwen.as_deref().unwrap_or(&[]), whole) { self.calls += 1; out.push(Piece::Call { name, args }); }
             return;
         }
-        if self.muse.is_some() || !matches!(self.mode, Mode::Name | Mode::Id | Mode::Args) { return; }
+        if self.muse.is_some() || self.gemma || !matches!(self.mode, Mode::Name | Mode::Id | Mode::Args) { return; }
         let (name, args) = (std::mem::take(&mut self.name), std::mem::take(&mut self.args));
         let had_args = self.mode == Mode::Args;
         self.mode = Mode::Text;
@@ -492,6 +526,27 @@ mod tests {
         (out, true)
     }
     const T: u32 = 5000;
+    #[test] fn answers_of_gemma() {
+        use tok::gemma::*;
+        let of = |think| Answer::gemma(&Start::Text, vec!["STOP".into()], false, vec![], vec![], think);
+        let go = |a: &mut Answer, toks: &[(u32, &str)]| { let mut out = vec![]; let mut on = true; for &(id, b) in toks { if !a.token(id, b.as_bytes(), id < 107, &mut out) { on = false; break; } } (out, on) };
+        let (th, tx) = (|s: &str| Piece::Think(s.into()), |s: &str| Piece::Text(s.into()));
+        // the channel's name is no part of the thought, also when it comes in pieces
+        let mut a = of(false);
+        let (p, on) = go(&mut a, &[(CHANNEL, ""), (T, "thou"), (T, "ght\nhm"), (T, "m"), (CHANNEL_END, ""), (T, "\n Ok"), (T, "."), (TURN_END, "")]);
+        assert_eq!((p, on, a.ended), (vec![th("hm"), th("m"), tx("Ok"), tx(".")], false, true));
+        // an empty thought, then a call, after which it waits for the result
+        let mut a = of(false);
+        let (p, on) = go(&mut a, &[(CHANNEL, ""), (T, "thought\n"), (CHANNEL_END, ""), (T, "Look."), (CALL, ""), (T, "call:f{a:"), (QUOTE, ""), (T, "x, }"), (QUOTE, ""), (T, ",n:2}"), (CALL_END, ""), (RESULT, "")]);
+        assert_eq!((p, on, a.ended, a.calls), (vec![tx("Look."), Piece::Call { name: "f".into(), args: r#"{"a": "x, }", "n": 2}"#.into() }], false, true, 1));
+        // the prompt may have begun the thought already; one that is cut off is still a thought, a call that is cut off is none
+        let mut a = of(true);
+        assert_eq!(go(&mut a, &[(T, "on it"), (CHANNEL_END, ""), (T, "a STOP b")]), (vec![th("on it"), tx("a ")], false));
+        let mut a = of(true);
+        let (mut p, _) = go(&mut a, &[(T, "x"), (CHANNEL_END, ""), (CALL, ""), (T, "call:f{a:"), (QUOTE, ""), (T, "un")]);
+        a.finish(&mut p);
+        assert_eq!((p, a.calls), (vec![th("x")], 0));
+    }
     #[test] fn calls_and_thoughts() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let (p, go) = run(&mut a, &[(tok::THINK, b""), (T, b"hm"), (tok::THINK_END, b""), (T, b"Ok."), (tok::CALLS, b""), (T, b"re"), (T, b"ad"), (tok::ARGS, b""), (T, b"{\"a\":"), (T, b" 1}"),

@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Gemma 4](#gemma-4) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files) or [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files).
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files), [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files) or [Gemma 4](#gemma-4) 26B-A4B and 31B.
 
 ## Which one?
 
@@ -21,6 +21,8 @@ One model runs at a time. Every model needs its own GPU code, so other models do
 | **Muse Glimmer 1.5 30B, Ora 3.1 bpw** | at least 262,144 tokens | 262,144 | a 24 GB graphics card | `--model muse-ora` |
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
+| **Gemma 4 26B-A4B, 4-bit** | 262,144 tokens | 32,000 | a 24 GB graphics card | `--model gemma-26b-qat` |
+| **Gemma 4 31B, 4-bit** | 35,840 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model gemma-31b` |
 
 How fast each one is: [benchmarks](BENCHMARKS.md). Quantization (4-bit, 8-bit) stores a model's numbers in fewer bits so that it fits into memory.
 **Which Qwen4?** The 4-bit file is faster and needs less RAM, the 8-bit file is closer to the original model. The 3-bit file is for cards with 12 or 16 GB:
@@ -42,6 +44,8 @@ AI\
    │                          (optional, for speed), and its picture reader, 3.6 GiB (optional, for pictures)
    ├─ Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF\     Flash-Next, 107 GiB with its draft head and picture reader
    ├─ DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF\     DeepSeek, 241 GiB with its word table, draft model and picture reader
+   ├─ gemma-4-26B-A4B-it-qat-GGUF\     Gemma 4 26B-A4B, 14.6 GiB with its draft model and picture reader
+   ├─ gemma-4-31B-it-GGUF\     Gemma 4 31B, 17.8 GiB with its draft model and picture reader
    ├─ Qwen4-35B-A3B-Unbound-GGUF\     Qwen4 Unbound, 33.9 GiB with its word table and picture reader
    └─ Qwen4-35B-A3B-GGUF\     its picture reader, 0.8 GiB (optional, for pictures), and one or both of:
       ├─ UD-Q4_K_XL\          Qwen4 in 4 bits, 33.7 GiB (its draft head is inside)
@@ -533,6 +537,45 @@ Any finetune of DeepSeek V4.1 Flash can run, and any other file of it, such as [
 
 Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
 
+## Gemma 4
+
+Made by [Google](https://huggingface.co/google); the files are from Unsloth. Two of its sizes run: the 26B-A4B, a mixture of experts, and the larger 31B, a dense model. Other sizes do not.
+The 26B-A4B is by far the faster one, and has room for much longer chats.
+
+**26B-A4B** in 4 bits. "QAT" means that Google trained this version to lose little in 4 bits:
+
+```powershell
+$to = "models\gemma-4-26B-A4B-it-qat-GGUF"
+hf download unsloth/gemma-4-26B-A4B-it-qat-GGUF gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf mtp-gemma-4-26B-A4B-it.gguf mmproj-BF16.gguf --local-dir $to
+```
+
+**31B** in 4 bits:
+
+```powershell
+$to = "models\gemma-4-31B-it-GGUF"
+hf download unsloth/gemma-4-31B-it-GGUF gemma-4-31B-it-Q4_K_S.gguf mtp-gemma-4-31B-it.gguf mmproj-BF16.gguf --local-dir $to
+```
+
+| | 26B-A4B | 31B |
+| --- | --- | --- |
+| **Name** | `--model gemma-26b-qat` | `--model gemma-31b` |
+| **On disk** | 13.3 GiB, draft model 0.2 GiB, picture reader 1.1 GiB | 16.2 GiB, draft model 0.5 GiB, picture reader 1.1 GiB |
+| **Type** | Mixture of experts: 30 layers with 128 experts each, 3,840 in total. Each token uses 8 per layer | Dense: 60 layers, every token uses all 31 billion parameters |
+| **Looks back** | 25 layers at the last 1,024 tokens, 5 at the whole chat | 50 layers at the last 1,024 tokens, 10 at the whole chat |
+| **Longest chat with 24 GB** | 262,144 tokens | 35,840 tokens, more with `--kv int8` |
+| **License** | Apache 2.0 | Apache 2.0 |
+
+- **On a card with 24 GB** all experts of the 26B-A4B and everything else lie in graphics memory. Smaller cards were not tried with either model.
+- **[Several agents at once](USAGE.md#several-agents-at-once)** work with both. With the 31B every agent takes 0.8 GiB of graphics memory besides its tokens, so 24 GB have room for two, or four with `--kv int8 --reserve 2`.
+- **Exactness of the 31B:** over 900 positions of three texts the distance from a 32-bit calculation of the same file (mean KL divergence) is 0.0005 when writing and 0.014 when reading, and the most likely next token is the same 99.8% and 99.2% of the time. At a few spots in one
+  of the texts the model stands between two answers, and the last digits of the calculation decide which one it takes.
+- **Pictures:** Gemma looks at a picture with 280 tokens. For small print, set **Closeness of pictures** in the settings, or `--picture-tokens`, to 560 or 1120.
+- **`--kv`:** `int8` stays close to the default (mean KL divergence 0.0003 to 0.007 with the 26B-A4B). `q4_0` noticeably changes its answers (up to 0.13).
+- **Finetunes** in the common GGUF formats are recognised by the page. ppkrol ran two, one of each size; here only the files above were run.
+- **Also offered on the page:** the ordinary 4-bit file of the 26B-A4B (`gemma-26b`) and one in 8 bits (`gemma-26b-8bit`). Neither has been run here yet.
+
+Support for Gemma 4 was begun by [ppkrol](https://github.com/ppkrol) (#150). [Benchmarks](benchmarks/gemma.md)
+
 ## Pictures
 
 | | One token for every | Largest picture | Reading 640 x 480 | Reading 1400 x 1000 | Reading the largest |
@@ -542,6 +585,7 @@ Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-res
 | **Muse Glimmer** | 28 x 28 pixels | 4,096 tokens, about 3 megapixels | 0.4 s | 2.3 s | about 8 s |
 | **Qwen3.8-Flash-Next** | 32 x 32 pixels | 4,096 tokens, about 4 megapixels | | | |
 | **DeepSeek V4.1 Flash** | 42 x 42 pixels | 1,024 tokens, about 1.7 megapixels | | | |
+| **Gemma 4** | 48 x 48 pixels | 280 tokens, about 0.6 megapixels; up to 1,120 tokens with `--picture-tokens` | | | |
 
 Larger pictures are reduced first. NemoChonk was measured with an early version. Qwen4 took 0.1 s for 500 x 380 pixels and 1.1 s for 1500 x 900.
 For these two, the picture reader alone needs 0.06 and 0.7 s with Qwen3.8-Flash-Next, and 0.11 and 1.1 s with DeepSeek. The first picture

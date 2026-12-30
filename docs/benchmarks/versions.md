@@ -135,6 +135,13 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 | 0.5.4 | 291.5 (−3%) | 5,527 (−3%) | 6,848 (−1%) | 7,176 (−1%) | 7,075 (−1%) | 130 ms |
 | 0.5.2 | 301.6 | 5,711 | 6,893 | 7,252 | 7,122 | 132 ms |
 
+**Qwen3.8-Flash-Next**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.5.8** | 89.7 (+12%) | 1,467 (+8%) | 2,886 (+2%) | 3,250 (+2%) | 3,260 (+2%) | 496 ms |
+| 0.5.7 | 80.1 | 1,364 | 2,837 | 3,190 | 3,191 | 495 ms |
+
 **Muse Glimmer 4-bit**
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
@@ -155,12 +162,17 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 | 0.6.25 | 232.5 (−3%) | 1,544 (+1%) | 1,535 (0%) | 1,516 (+1%) | 1,457 (+2%) | 152 ms |
 | 0.5.11 | 240.3 | 1,535 | 1,534 | 1,503 | 1,435 | 141 ms |
 
-**Qwen3.8-Flash-Next**
+**Gemma 4 26B**
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.8** | 89.7 (+12%) | 1,467 (+8%) | 2,886 (+2%) | 3,250 (+2%) | 3,260 (+2%) | 496 ms |
-| 0.5.7 | 80.1 | 1,364 | 2,837 | 3,190 | 3,191 | 495 ms |
+| **0.7.0** | 384.1 | 5,847 | 6,510 | 6,166 | 5,208 | 99 ms |
+
+**Gemma 4 31B**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.7.0** | 158.9 | 1,108 | 1,134 | 1,098 | 978 | 206 ms |
 
 **DeepSeek V4.1 Flash**
 

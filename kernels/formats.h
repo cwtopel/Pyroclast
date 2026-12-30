@@ -14,12 +14,12 @@
 #include "grids16.h"
 
 // The formats by their numbers in GGUF files. F_IQ1 is IQ1_M, which IQ1_S is turned into.
-enum { F_Q8 = 8, F_Q2K = 10, F_Q3K = 11, F_Q4K = 12, F_Q5K = 13, F_Q6K = 14, F_IQ2XXS = 16, F_IQ2XS = 17, F_IQ3XXS = 18, F_IQ3S = 21, F_IQ2S = 22, F_IQ4XS = 23, F_IQ1 = 29, F_Q20 = 42 };
+enum { F_Q40 = 2, F_Q8 = 8, F_Q2K = 10, F_Q3K = 11, F_Q4K = 12, F_Q5K = 13, F_Q6K = 14, F_IQ2XXS = 16, F_IQ2XS = 17, F_IQ3XXS = 18, F_IQ3S = 21, F_IQ2S = 22, F_IQ4XS = 23, F_IQ1 = 29, F_Q20 = 42 };
 // Bytes of A, B and C per 32 weights, and of S per 256.
-template <int F> constexpr int MIX_A = F == F_Q8 ? 32 : F == F_Q4K || F == F_Q5K || F == F_Q6K || F == F_IQ4XS ? 16 : F == F_IQ1 ? 4 : 8;
+template <int F> constexpr int MIX_A = F == F_Q8 ? 32 : F == F_Q40 || F == F_Q4K || F == F_Q5K || F == F_Q6K || F == F_IQ4XS ? 16 : F == F_IQ1 ? 4 : 8;
 template <int F> constexpr int MIX_B = F == F_Q6K ? 8 : F == F_Q5K || F == F_Q3K || F == F_IQ3XXS || F == F_IQ3S ? 4 : F == F_IQ1 ? 2 : 0;
 template <int F> constexpr int MIX_C = F == F_IQ2XXS || F == F_IQ3XXS ? 0 : F == F_IQ4XS || F == F_IQ2XS || F == F_IQ1 ? 1 : 2;
-template <int F> constexpr int MIX_S = F == F_Q8 || F == F_Q20 ? 0 : F == F_Q2K || F == F_Q4K || F == F_Q5K ? 4 : 2;
+template <int F> constexpr int MIX_S = F == F_Q8 || F == F_Q40 || F == F_Q20 ? 0 : F == F_Q2K || F == F_Q4K || F == F_Q5K ? 4 : 2;
 // Has the second half of a block a scale of its own? Is something taken off every weight?
 template <int F> constexpr bool MIX_TWO = F == F_Q2K || F == F_Q3K || F == F_Q6K || F == F_IQ2XS || F == F_IQ2S || F == F_IQ1;
 template <int F> constexpr bool MIX_LOW = F == F_Q2K || F == F_Q4K || F == F_Q5K;
@@ -66,7 +66,7 @@ template <int F> DEV MixScale mix_scale(const MixRaw& r) {
     auto scales = [&](f32 a0, f32 a1) { o.a[0] = a0; o.a[1] = a1; };
     auto odd = [&](u32 s) { return (f32)(2u * s + 1u); };
     o.c[0] = o.c[1] = 0; o.signs = 0;
-    if constexpr (F == F_Q8 || F == F_Q20) scales(d, d);
+    if constexpr (F == F_Q8 || F == F_Q40 || F == F_Q20) scales(d, d);
     if constexpr (F == F_IQ4XS) { const f32 a = d * (f32)(i32)(i8)r.c; scales(a, a); }
     if constexpr (F == F_Q6K || F == F_Q3K) scales(d * (f32)(i32)(i8)r.c, d * (f32)(i32)(i8)(r.c >> 8));
     if constexpr (F == F_Q4K || F == F_Q5K) { const f32 a = d * (f32)(r.c & 255u); scales(a, a); o.c[0] = o.c[1] = half_of(r.s >> 16) * (f32)(r.c >> 8) - (F == F_Q4K ? 8.0f : 16.0f) * a; }
@@ -97,7 +97,7 @@ template <int F, bool HALF, class Books> DEV void mix_eight(const MixRaw& r, u32
     if constexpr (F == F_Q8) {
 #pragma unroll
         for (int i = 0; i < 2; ++i) bytes(i, r.a[HALF ? h * 2 + i : h * 4 + half * 2 + i]);
-    } else if constexpr (F == F_Q4K || F == F_Q5K || F == F_Q6K || F == F_IQ4XS || F == F_Q2K || F == F_Q3K || F == F_Q20) {
+    } else if constexpr (F == F_Q40 || F == F_Q4K || F == F_Q5K || F == F_Q6K || F == F_IQ4XS || F == F_Q2K || F == F_Q3K || F == F_Q20) {
         const u32 b0 = r.b[0] >> half * 2, b1 = r.b[1] >> half * 2, two = r.a[h] >> half * 4;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -107,7 +107,7 @@ template <int F, bool HALF, class Books> DEV void mix_eight(const MixRaw& r, u32
                 const u32 k = q & 0x07070707u, top = q >> 3 & 0x01010101u, m = (top << 8) - top;
                 q = (__builtin_amdgcn_perm(0x71594535u, 0x26190D01u, k) & m) | (__builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, k) & ~m);
             }
-            if constexpr (F == F_Q4K) q = less(q, 8);
+            if constexpr (F == F_Q40 || F == F_Q4K) q = less(q, 8);
             if constexpr (F == F_Q5K) q = less(q | (b0 >> j & 0x01010101u) << 4, 16);
             if constexpr (F == F_Q6K) q = less(q | (b0 >> j & 0x01010101u) << 4 | (b1 >> j & 0x01010101u) << 5, 32);
             if constexpr (F == F_Q3K) q = less(q | (b0 >> j & 0x01010101u) << 2, 4);
@@ -145,6 +145,10 @@ template <int F> struct FarBook { template <class T> __attribute__((device, alwa
 template <int F> struct Mix { static constexpr int FMT = F; };
 template <class Do> DEV void with_format(int fmt, Do f) {
     switch (fmt) {
+#ifdef MIX_FEW                                             // the formats of draft models
+        case F_Q40: f(Mix<F_Q40>()); break;
+        case F_Q8: f(Mix<F_Q8>()); break;
+#else
         case F_Q8: f(Mix<F_Q8>()); break;
         case F_Q2K: f(Mix<F_Q2K>()); break;
         case F_Q3K: f(Mix<F_Q3K>()); break;
@@ -159,6 +163,7 @@ template <class Do> DEV void with_format(int fmt, Do f) {
         case F_IQ4XS: f(Mix<F_IQ4XS>()); break;
         case F_IQ1: f(Mix<F_IQ1>()); break;
         case F_Q20: f(Mix<F_Q20>()); break;
+#endif
         default: break;
     }
 }

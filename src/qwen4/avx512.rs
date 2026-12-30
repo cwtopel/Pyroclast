@@ -6,22 +6,30 @@ use super::nv::UE;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
 
-/// x / (1 + e^-x)
+/// x / (1 + e^-z)
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-unsafe fn silu16(x: __m512) -> __m512 {
+unsafe fn over16(x: __m512, z: __m512) -> __m512 {
     let s = _mm512_set1_ps;
-    let t = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), x), s(88.0)), s(-100.0));
+    let t = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), z), s(88.0)), s(-100.0));
     let n = _mm512_roundscale_ps::<0>(_mm512_mul_ps(t, s(std::f32::consts::LOG2_E)));
     let r = _mm512_fnmadd_ps(n, s(-2.121_944_4e-4), _mm512_fnmadd_ps(n, s(0.693_359_4), t));
     let mut p = s(1.0 / 5040.0);
     for c in [1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] { p = _mm512_fmadd_ps(p, r, s(c)); }
     _mm512_div_ps(x, _mm512_add_ps(_mm512_scalef_ps(p, n), s(1.0)))
 }
-/// out = silu(g) * u for `n` values, a multiple of 16.
+/// See avx2.rs.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn act16(x: __m512) -> __m512 {
+    if !super::sizes::GELU { return over16(x, x); }
+    let s = _mm512_set1_ps;
+    over16(x, _mm512_mul_ps(s(1.595_769_1), _mm512_fmadd_ps(_mm512_mul_ps(_mm512_mul_ps(s(0.044715), x), x), x, x)))
+}
+/// out = silu(g) * u (or gelu) for `n` values, a multiple of 16.
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) {
-    for i in (0..n).step_by(16) { _mm512_storeu_ps(out.add(i), _mm512_mul_ps(silu16(_mm512_loadu_ps(g.add(i))), _mm512_loadu_ps(u.add(i)))); }
+    for i in (0..n).step_by(16) { _mm512_storeu_ps(out.add(i), _mm512_mul_ps(act16(_mm512_loadu_ps(g.add(i))), _mm512_loadu_ps(u.add(i)))); }
 }
 /// Two blocks of 16 weights, not yet scaled.
 #[inline]

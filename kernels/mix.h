@@ -4,6 +4,14 @@
 // How the formats lie: see formats.h.
 #pragma once
 #include "formats.h"
+#ifdef MIX_FEW                                             // only formats without a codebook, and only what passes of up to 8 tokens need
+#define BOOKS 1
+#else
+#define BOOKS 1024
+#endif
+#ifndef MIX_ACT
+#define MIX_ACT silu                                       // what the gate of a feed-forward goes through
+#endif
 
 // Up to three matrices one under the other. y: [part][16 tokens][stride]; `limit`: the real rows of all of them.
 struct FormatArgs { FormatMat m[3]; const f16* x; f32* y; i32 T, K, stride, limit; f32 scale; i32 parts, bend, pad; };
@@ -42,7 +50,7 @@ template <int F, class Books> DEV Operand mix_operand(const MixRaw& r, u32 signs
 // The format's codebook in the group's own memory. A wave gets its loads in the order it asked for them: a look into a codebook in the card's
 // memory, though it lies in the caches, would wait for all the weights that are on their way.
 struct Book {
-    u32x4 (&e)[1024];
+    u32x4 (&e)[BOOKS];
     template <class T> __attribute__((device, always_inline)) T at(u32 i) const { return *(const T*)((const u8*)e + i); }
 };
 // EIGHTS > 0: each half of a wave works out the same 8 tokens, for 16 rows of its own, and then the next 8 with the same weights. Nothing has
@@ -62,7 +70,7 @@ template <int F, class Books> DEV Operand whole_operand(const MixRaw& r, u32 sig
 template <int F, int EIGHTS> DEV Operand mix_part(const MixRaw& r, u32 signs, int h, int half, const Book& book) {
     if constexpr (EIGHTS > 0) return whole_operand<F>(r, signs, h, book); else return mix_operand<F>(r, signs, h, half, book);
 }
-template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][16], u32x4 (&words)[1024]) {
+template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][16], u32x4 (&words)[BOOKS]) {
     constexpr bool NARROW = EIGHTS > 0;
     constexpr int EACH = NARROW ? 32 : 16, Q = ROWS16 * 16 / EACH, G = NARROW ? EIGHTS : 1;   // rows that a product gives; products with the same weights
     const Book book{words};
@@ -161,7 +169,7 @@ template <int Q> DEV f32 mix_sum(const f32 (&part)[MIX_WAVES][Q * 16][16], int r
 }
 template <int EIGHTS> DEV void mix_pass(const FormatArgs& a) {
     LDS f32 part[MIX_WAVES][MIX_Q * 16][16];
-    LDS u32x4 book[1024];
+    LDS u32x4 book[BOOKS];
     const int first = same(gid()) * MIX_Q * 16;
     int row = first;
     FormatMat m = a.m[0];
@@ -175,10 +183,10 @@ template <int EIGHTS> DEV void mix_pass(const FormatArgs& a) {
         if (t < a.T && first + r < a.limit) a.y[(i64)(gidy() * 16 + t) * a.stride + first + r] = a.bend ? bend(v) : v;
     }
 }
-// silu(gate) * up as the next input. m: gate, up.
+// MIX_ACT(gate) * up as the next input. m: gate, up.
 template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
     LDS f32 part[MIX_WAVES][MIX_Q * 16][16];
-    LDS u32x4 book[1024];
+    LDS u32x4 book[BOOKS];
     const int first = same(gid()) * MIX_Q * 16;
     constexpr int MINE = (MIX_Q * 256 + MIX_WAVES * 32 - 1) / (MIX_WAVES * 32);
     f32 gate[MINE];
@@ -192,16 +200,19 @@ template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
             if (j >= MIX_Q * 256) break;
             const f32 v = mix_sum<MIX_Q>(part, r, t);
             if (k == 0) gate[e] = v;
-            else if (t < a.T) ((f16*)a.y)[(i64)t * a.stride + first + r] = (f16)(silu(gate[e]) * v * MID);
+            else if (t < a.T) ((f16*)a.y)[(i64)t * a.stride + first + r] = (f16)(MIX_ACT(gate[e]) * v * MID);
         }
         if (k == 0) barrier();
     }
 }
+#ifndef MIX_FEW
 KERNEL WG(MIX_WAVES * 32) void d_mix(FormatArgs a) { mix_pass<WIDE_EIGHTS>(a); }
 KERNEL WG(MIX_WAVES * 32) void d_mix_ffn(FormatArgs a) { mix_pass_ffn<WIDE_EIGHTS>(a); }
+#endif
 KERNEL WG(MIX_WAVES * 32) void d_mix8(FormatArgs a) { mix_pass<RDNA4 ? 0 : 1>(a); }
 KERNEL WG(MIX_WAVES * 32) void d_mix8_ffn(FormatArgs a) { mix_pass_ffn<RDNA4 ? 0 : 1>(a); }
 
+#ifndef MIX_FEW
 // ================================================================ prompts
 // As `pmul`, but a wave asks for the format of its rows' matrix. `which(wave)`: matrix and first row of a wave's 32 rows of the tile.
 // 227 registers: below 241 a sixth wave fits on a SIMD of an RX 7900. Fetching a step ahead, as there, gains nothing more here.
@@ -296,10 +307,12 @@ KERNEL WG(128) W8 void p_mix_ffn(FormatArgs a) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const i64 t = t0 + mm_token((wave & 1) * 64 + j * 16, n, i);
-                    if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(silu(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
+                    if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(MIX_ACT(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
                 }
     });
 }
+#endif
+#ifndef MIX_NO_WORDS
 // Tokens from a table in RAM in any of the formats, normed unless `plain`. The table has the four parts of a matrix, but row by row.
 struct EmbedMixArgs { const u8* table; const u32* ids; f32* h; i32 plain, fmt, rows; };
 KERNEL WG(256) void m_embed_mix(EmbedMixArgs a) {
@@ -346,3 +359,4 @@ KERNEL WG(256) void m_embed_bf16(EmbedArgs a) {
 #pragma unroll
         for (int i = 0; i < 32; ++i) a.h[(i64)t * WIDE + l * 32 + i] = v[i] * k;
 }
+#endif

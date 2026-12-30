@@ -8,13 +8,13 @@ use crate::cpu::sum16;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
 
-/// x / (1 + e^-x)
+/// x / (1 + e^-z)
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn silu8(x: __m256) -> __m256 {
+unsafe fn over8(x: __m256, z: __m256) -> __m256 {
     let s = |v: f32| _mm256_set1_ps(v);
     // below -87 e^t + 1 is 1 anyway
-    let t = _mm256_max_ps(_mm256_min_ps(_mm256_sub_ps(_mm256_setzero_ps(), x), s(88.0)), s(-87.0));
+    let t = _mm256_max_ps(_mm256_min_ps(_mm256_sub_ps(_mm256_setzero_ps(), z), s(88.0)), s(-87.0));
     let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(t, s(std::f32::consts::LOG2_E)));
     let r = _mm256_fnmadd_ps(n, s(-2.121_944_4e-4), _mm256_fnmadd_ps(n, s(0.693_359_4), t));
     let mut p = s(1.0 / 5040.0);
@@ -22,10 +22,18 @@ unsafe fn silu8(x: __m256) -> __m256 {
     let k = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)))); // 2^n
     _mm256_div_ps(x, _mm256_add_ps(_mm256_mul_ps(p, k), s(1.0)))
 }
-/// out = silu(g) * u for `n` values, a multiple of 16.
+/// silu(x), or gelu(x) in its tanh form for the experts that have that: x (1 + tanh u) / 2 = x / (1 + e^-2u).
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn act8(x: __m256) -> __m256 {
+    if !super::sizes::GELU { return over8(x, x); }
+    let s = |v: f32| _mm256_set1_ps(v);
+    over8(x, _mm256_mul_ps(s(1.595_769_1), _mm256_fmadd_ps(_mm256_mul_ps(_mm256_mul_ps(s(0.044715), x), x), x, x)))
+}
+/// out = silu(g) * u (or gelu) for `n` values, a multiple of 16.
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) {
-    for i in (0..n).step_by(8) { _mm256_storeu_ps(out.add(i), _mm256_mul_ps(silu8(_mm256_loadu_ps(g.add(i))), _mm256_loadu_ps(u.add(i)))); }
+    for i in (0..n).step_by(8) { _mm256_storeu_ps(out.add(i), _mm256_mul_ps(act8(_mm256_loadu_ps(g.add(i))), _mm256_loadu_ps(u.add(i)))); }
 }
 /// Eight weights, not yet scaled.
 #[inline]

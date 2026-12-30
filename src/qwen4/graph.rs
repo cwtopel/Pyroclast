@@ -2515,7 +2515,7 @@ impl Engine {
     }
     /// Guesses up to `most` tokens after `input`, going on while the chance that all of them are right is good enough.
     /// Returns where the pass finds [input, guesses], and the guesses with the draft head's own confidence.
-    fn draft(&mut self, input: u32, most: usize, _: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+    fn draft(&mut self, input: u32, most: usize, _: (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
         let c = self.new_pairs(input);
@@ -2551,6 +2551,8 @@ impl Engine {
         self.drafting(|e| e.draft_in(m.draft.as_ref().unwrap(), ids, hs, c, at));
         self.pairs += c;
     }
+    /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
+    fn uncut(&self, _: usize, t: usize) -> usize { t }
     /// After a chunk of the prompt: the draft head sees its last pairs, as far as it looks back. Only their keys and values count.
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         let m = self.m.clone();

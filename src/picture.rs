@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Whose picture reader a picture is prepared for.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind { Nemo, Qwen, Muse, Deep }
+pub enum Kind { Nemo, Qwen, Muse, Deep, Gemma }
 impl Kind {
-    pub fn of(g: &Gguf) -> Option<Kind> { match g.meta.get("clip.projector_type").or(g.meta.get("clip.vision.projector_type")) { Some(gguf::Value::Str(s)) if s == b"pixtral" => Some(Kind::Nemo), Some(gguf::Value::Str(s)) if s == b"qwen3vl_merger" => Some(Kind::Qwen), Some(gguf::Value::Str(s)) if s == b"muse-glimmer-1.5" => Some(Kind::Muse), Some(gguf::Value::Str(s)) if s == b"deepseek41v" => Some(Kind::Deep), _ => None } }
-    pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse, crate::tok::Family::DeepSeek => Kind::Deep } }
+    pub fn of(g: &Gguf) -> Option<Kind> { match g.meta.get("clip.projector_type").or(g.meta.get("clip.vision.projector_type")) { Some(gguf::Value::Str(s)) if s == b"pixtral" => Some(Kind::Nemo), Some(gguf::Value::Str(s)) if s == b"qwen3vl_merger" => Some(Kind::Qwen), Some(gguf::Value::Str(s)) if s == b"muse-glimmer-1.5" => Some(Kind::Muse), Some(gguf::Value::Str(s)) if s == b"deepseek41v" => Some(Kind::Deep), Some(gguf::Value::Str(s)) if s == b"gemma4v" => Some(Kind::Gemma), _ => None } }
+    pub fn for_model(f: crate::tok::Family) -> Kind { match f { crate::tok::Family::Tekken => Kind::Nemo, crate::tok::Family::Qwen => Kind::Qwen, crate::tok::Family::Muse => Kind::Muse, crate::tok::Family::DeepSeek => Kind::Deep, crate::tok::Family::Gemma => Kind::Gemma } }
 }
 /// A model's picture reader. Each stays in page-locked RAM and borrows VRAM only while it reads.
 pub trait Reader: Sized {
@@ -42,6 +42,11 @@ pub const DEEP_PATCH: usize = 14;
 pub const DEEP_FOLD: usize = 3; // patches of a token, across and down
 const DEEP_TOKENS: usize = 1024; // the most one picture gets, with its marks
 const DEEP_PIXELS: f64 = 295936.0; // smaller pictures are enlarged
+pub const GEMMA_PATCH: usize = 16;
+pub const GEMMA_FOLD: usize = 3; // patches of a token, across and down
+/// The most tokens a picture gets with Gemma 4, one of GEMMA_SIZES: every picture is brought to about this many. --picture-tokens
+pub static GEMMA_TOKENS: AtomicUsize = AtomicUsize::new(280);
+pub const GEMMA_SIZES: [usize; 5] = [70, 140, 280, 560, 1120];
 /// Pixels a picture has for Qwen4. The model itself would take up to four times the most, 16,384 tokens for one picture.
 const QWEN_PIXELS: (usize, usize) = (65536, 4096 * QWEN_CELL * QWEN_CELL);
 
@@ -300,6 +305,17 @@ fn deep_grid(w: usize, h: usize) -> (usize, usize) {
     let by = (mw.floor() * cell / w).min(mh.floor() * cell / h);
     (((w * by / p).floor() as usize).max(1), ((h * by / p).floor() as usize).max(1))
 }
+/// Gemma: width and height in tokens, as its own preparation finds them: the picture's shape with as many pixels as `most` tokens have, small ones are
+/// enlarged; what is left over at the edges is squeezed in.
+fn gemma_grid(w: usize, h: usize, most: usize) -> (usize, usize) {
+    let cell = (GEMMA_PATCH * GEMMA_FOLD) as f64;
+    let by = ((most as f64 * cell * cell) / (w as f64 * h as f64)).sqrt();
+    match ((by * w as f64 / cell).floor() as usize, (by * h as f64 / cell).floor() as usize) {
+        (0, _) => (1, (h / w).clamp(1, most)),
+        (_, 0) => ((w / h).clamp(1, most), 1),
+        x => x,
+    }
+}
 /// A mark before the picture, one after each row, and one behind it.
 fn deep_tokens(gw: usize, gh: usize) -> usize { gh * (gw + 1) + 2 }
 /// The picture in its own shape in the middle, grey beside it.
@@ -372,6 +388,11 @@ pub struct Picture { pub kind: Kind, pub id: u64, pub gw: usize, pub gh: usize, 
 impl Picture {
     /// `id` stands for the picture's content: the same picture must always get the same one.
     pub fn new(kind: Kind, id: u64, img: &Rgb) -> Result<Picture, String> {
+        if kind == Kind::Gemma {
+            let (gw, gh) = gemma_grid(img.w, img.h, GEMMA_TOKENS.load(Relaxed));
+            let (w, h) = (gw * GEMMA_FOLD * GEMMA_PATCH, gh * GEMMA_FOLD * GEMMA_PATCH);
+            return Ok(Picture { kind, id, gw, gh, fine: (gw * GEMMA_FOLD, gh * GEMMA_FOLD), patches: Mutex::new(cut::<GEMMA_PATCH>(&resize(img, w, h, false), w, h)), seen: OnceLock::new() });
+        }
         if kind == Kind::Deep {
             let (w, h) = deep_grid(img.w, img.h);
             return Ok(Picture { kind, id, gw: w.div_ceil(DEEP_FOLD), gh: h.div_ceil(DEEP_FOLD), fine: (w, h), patches: Mutex::new(deep_patches(img, w, h)), seen: OnceLock::new() });
@@ -389,7 +410,7 @@ impl Picture {
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.tokens() as u64).map(|i| {
             let x = (self.id ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-            1 << 31 | match self.kind { Kind::Nemo | Kind::Muse | Kind::Deep => (x >> 33) as u32, Kind::Qwen => (self.gw as u32) << 21 | (x >> 43) as u32 }
+            1 << 31 | match self.kind { Kind::Nemo | Kind::Muse | Kind::Deep | Kind::Gemma => (x >> 33) as u32, Kind::Qwen => (self.gw as u32) << 21 | (x >> 43) as u32 }
         })
     }
     /// What the model gets instead of token embeddings, H values per token; after `Eyes::read`.
@@ -707,6 +728,7 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) ->
         Some(Kind::Qwen) => see_with::<crate::qwen4::eyes::Eyes>(Kind::Qwen, reader, file, out, card),
         Some(Kind::Muse) => see_with::<crate::muse::eyes::Eyes>(Kind::Muse, reader, file, out, card),
         Some(Kind::Deep) => see_with::<crate::deepseek::eyes::Eyes>(Kind::Deep, reader, file, out, card),
+        Some(Kind::Gemma) => see_with::<crate::gemma::eyes::Eyes>(Kind::Gemma, reader, file, out, card),
         None => Err(format!("{} is not a picture reader for these models", reader.display())),
     }
 }
@@ -742,6 +764,11 @@ fn save(f: &str, v: &[f32]) -> Result<(), String> { std::fs::write(f, unsafe { s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn gemma_sizes() {
+        for (w, h, most, want) in [(960, 672, 280, (20, 14)), (100, 100, 280, (16, 16)), (1920, 1080, 280, (22, 12)), (1920, 1080, 1120, (44, 25)), (10000, 1, 280, (280, 1)), (1, 10000, 70, (1, 70))] {
+            assert_eq!(gemma_grid(w, h, most), want, "{w} x {h}");
+        }
+    }
     #[test] fn sizes() {
         // (picture, cells) as in the reference: at most 1540 on the longer side, then up to whole cells
         for ((w, h), want) in [((1540, 1540), (55, 55)), ((28, 28), (1, 1)), ((1, 1), (1, 1)), ((29, 28), (2, 1)), ((4000, 3000), (55, 42)), ((3000, 4000), (42, 55)), ((1920, 1080), (55, 31)), ((10000, 10), (55, 1)), ((640, 480), (23, 18))] { assert_eq!(grid(w, h), want, "{w} x {h}"); }

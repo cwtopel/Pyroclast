@@ -874,6 +874,7 @@ pub mod tests {
         }
     }
     #[test] fn experts_of_all_kinds() {
+        if super::super::sizes::GELU { return; } // no file of Gemma has its experts like this
         let mut seed = 7u32;
         let mut next = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         for kind in Sort::ALL.iter().flat_map(|s| s.kinds()) {
@@ -898,7 +899,7 @@ pub mod tests {
             unsafe { expert(e.as_ptr(), more.as_ptr(), kind, &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
             for (x, y) in xs.iter().zip(&many) {
                 let row = |w: &[f64], r: usize| (0..H).map(|i| w[r * H + i] * x[i] as f64).sum::<f64>();
-                let mid: Vec<f64> = (0..M).map(|r| { let g = row(&want[0], r); g / (1.0 + (-g).exp()) * row(&want[1], r) }).collect();
+                let mid: Vec<f64> = (0..M).map(|r| { let g = row(&want[0], r); super::super::experts::act(g) * row(&want[1], r) }).collect();
                 let out: Vec<f64> = (0..H).map(|r| (0..M).map(|i| want[2][r * M + i] * mid[i]).sum()).collect();
                 let top = out.iter().fold(0f64, |a, b| a.max(b.abs()));
                 let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);

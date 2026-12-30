@@ -2,6 +2,31 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.1 - 2026-12-30
+
+**Fixed**
+- **Gemma 4 26B-A4B no longer slows down after an answer with repetition penalties.** It stopped guessing words ahead for the next 2,000 words or so and wrote about 245 instead of 390 tok/s. Now such an answer keeps to itself how often its guesses were right.
+  That holds for all models that guess with a draft model of their own, except Muse Glimmer, which decides in another way. The words they write stay the same.
+
+**Changed**
+- The front page names the exact file that was measured for every model.
+
+## 0.7.0 - 2026-12-29
+
+**New**
+- **Gemma 4 from Google**, as 26B-A4B and as 31B, with text, thoughts, tools, JSON, pictures and several agents at once. Get them on the page under "Get models". Support was written by [ppkrol](https://github.com/ppkrol) (#150, #127); faster
+  passes, the agents and longer chats with the 31B came on top. [More](docs/MODELS.md#gemma-4)
+- In BetterBench the 26B-A4B writes 384 tok/s and reads up to 6,510 tok/s, the 31B 159 and 1,134. [All numbers](docs/benchmarks/gemma.md)
+
+> **Gemma support is still early.** Both models work and their answers were checked, but they are not tuned as far as the other models yet. The coming versions will make them faster, above all reading with the 31B. So far they ran on an RX 7900 XTX only: if you try another card, please tell how it goes.
+
+**Fixed**
+- **"Sees pictures"** on the page, and in opencode's model list, is now right for every model: it was missing where the picture reader has another name than expected.
+- **Muse Glimmer with several agents:** a follow-up question goes on in its own chat however long the last answer was, so nothing is read again.
+
+**Changed**
+- The front page shows Pyroclast's own numbers only, for all models in one chart.
+
 ## 0.6.8 - 2026-12-29
 
 **Changed**

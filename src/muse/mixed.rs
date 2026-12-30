@@ -1,6 +1,6 @@
 // Matrices of files in which every tensor may have another format, 2 to 8 bits per weight: from the file's order into that of
 // kernels/mix.h, where the four parts A, B, C and S are explained. Only the order changes, no number is rounded.
-use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, Q2_0, Q4_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
 use crate::qwen4::grids::{IQ1S, IQ2S, IQ2XS, IQ2XXS, IQ3S, IQ3XXS, LEVELS2, LEVELS3X};
 use crate::qwen4::kq;
 use std::arch::x86_64::*;
@@ -11,7 +11,7 @@ pub fn kernel_format(ty: u32) -> u32 { if ty == IQ1_S { IQ1_M } else { ty } }
 /// Bytes of A, B and C per 32 weights, and of S per 256: MIX_A .. MIX_S in kernels/mix.h.
 pub const fn sizes(ty: u32) -> [usize; 4] {
     match ty {
-        Q8_0 => [32, 0, 2, 0], Q2_K => [8, 0, 2, 4], Q3_K => [8, 4, 2, 2], Q4_K => [16, 0, 2, 4], Q5_K => [16, 4, 2, 4], Q6_K => [16, 8, 2, 2], IQ4_XS => [16, 0, 1, 2],
+        Q8_0 => [32, 0, 2, 0], Q4_0 => [16, 0, 2, 0], Q2_K => [8, 0, 2, 4], Q3_K => [8, 4, 2, 2], Q4_K => [16, 0, 2, 4], Q5_K => [16, 4, 2, 4], Q6_K => [16, 8, 2, 2], IQ4_XS => [16, 0, 1, 2],
         IQ2_XXS => [8, 0, 0, 2], IQ2_XS => [8, 0, 1, 2], IQ2_S => [8, 0, 2, 2], IQ3_XXS => [8, 4, 0, 2], IQ3_S => [8, 4, 2, 2], IQ1_S | IQ1_M => [4, 2, 1, 2], Q2_0 => [8, 0, 2, 0],
         _ => unreachable!(),
     }
@@ -100,6 +100,7 @@ pub fn read_slowly(ty: u32, b: &[u8]) -> Cell {
     let sevens = |x: u32| (0..4).fold(0u32, |a, l| a | (x >> (7 * l) & 127) << (8 * l));
     match ty {
         Q8_0 => for (c, x) in b.chunks_exact(34).enumerate() { r.c[c].copy_from_slice(&x[..2]); r.a[c].copy_from_slice(&x[2..]); },
+        Q4_0 => for (c, x) in b.chunks_exact(18).enumerate() { r.c[c].copy_from_slice(&x[..2]); r.a[c][..16].copy_from_slice(&x[2..]); },
         Q4_K | Q5_K | Q6_K | IQ4_XS => {
             let k = kq::read_slowly(ty, b);
             r.s = k.sup;

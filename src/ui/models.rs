@@ -5,16 +5,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The names --model knows and what the page calls them.
-const KNOWN: [(&str, &str); 11] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
-        ("muse", "Muse Glimmer 1.5 30B"), ("muse-int4", "Muse Glimmer 1.5 30B, INT4"), ("muse-3bit", "Muse Glimmer 1.5 30B, 3-bit"), ("muse-ora", "Muse Glimmer 1.5 30B, Ora 3.1 bpw"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek V4.1 Flash")];
+const KNOWN: [(&str, &str); 15] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
+        ("muse", "Muse Glimmer 1.5 30B"), ("muse-int4", "Muse Glimmer 1.5 30B, INT4"), ("muse-3bit", "Muse Glimmer 1.5 30B, 3-bit"), ("muse-ora", "Muse Glimmer 1.5 30B, Ora 3.1 bpw"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek V4.1 Flash"),
+        ("gemma-26b-qat", "Gemma 4 26B-A4B, 4-bit QAT"), ("gemma-26b", "Gemma 4 26B-A4B, 4-bit"), ("gemma-26b-8bit", "Gemma 4 26B-A4B, 8-bit"), ("gemma-31b", "Gemma 4 31B")];
 
 /// The models Pyroclast has GPU code for, and anything else. The order is that of the page.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Kind { NemoChonk, Qwen4, Muse, FlashNext, DeepSeek, Other }
+pub enum Kind { NemoChonk, Qwen4, Muse, Gemma26, Gemma31, FlashNext, DeepSeek, Other }
 impl Kind {
-    pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Other => "Other files" } }
+    pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Gemma26 => "Gemma 4 26B-A4B", Kind::Gemma31 => "Gemma 4 31B", Kind::Other => "Other files" } }
     /// Whose settings these are (`who` in settings.rs). There are none for other files.
-    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Other => '-' } }
+    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Gemma26 => 'x', Kind::Gemma31 => 'g', Kind::Other => '-' } }
 }
 
 /// Whether Pyroclast can run a file. `why`: what is in the way, in plain words; `detail`: the same for those who know the formats.
@@ -184,7 +185,13 @@ pub fn judge(mut g: Gguf) -> Verdict {
             if let Err(why) = word_table(&mut g) { return no(Kind::DeepSeek, why, "per_layer_token_embd.weight".into()); }
             (Kind::DeepSeek, Model::formats(&g).map(|_| ()))
         }
-        _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
+        "gemma4" => {
+            use crate::gemma::{dense::model::Model as Dense, moe::model::Model as Moe};
+            if Moe::known(&g) { (Kind::Gemma26, Moe::fits(&g)) }
+            else if Dense::known(&g) { (Kind::Gemma31, Dense::fits(&g)) }
+            else { return no(Kind::Other, "It is a Gemma 4 of another size. Pyroclast's GPU code is made for the 31B and the 26B-A4B alone.", format!("architecture {arch}, embedding_length {:?}, block_count {:?}", g.int("gemma4.embedding_length"), g.int("gemma4.block_count"))); }
+        }
+        _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Gemma 4 31B and 26B-A4B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
     };
     if let Err(detail) = formats {
         if detail.contains("no tensor") { return no(kind, "It is not a whole model: something that belongs to one is missing.", detail); }
@@ -224,11 +231,12 @@ fn only(g: &Gguf, end: &str, formats: &[u32]) -> Result<(), String> {
 mod tests {
     use super::*;
     /// A file with an architecture and a tensor, or one that is no GGUF at all.
-    fn write(p: &Path, arch: &str) {
+    fn write(p: &Path, arch: &str) { with(p, "general.architecture", arch) }
+    fn with(p: &Path, key: &str, value: &str) {
         let mut b = b"GGUF".to_vec();
         b.extend(3u32.to_le_bytes()); b.extend(1u64.to_le_bytes()); b.extend(1u64.to_le_bytes());
         let text = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
-        text(&mut b, "general.architecture"); b.extend(8u32.to_le_bytes()); text(&mut b, arch);
+        text(&mut b, key); b.extend(8u32.to_le_bytes()); text(&mut b, value);
         text(&mut b, "a.weight"); b.extend(1u32.to_le_bytes()); b.extend(4u64.to_le_bytes()); b.extend(gguf::F8.to_le_bytes()); b.extend(0u64.to_le_bytes());
         b.resize(b.len().next_multiple_of(32) + 4, 0);
         std::fs::write(p, b).unwrap();
@@ -243,6 +251,24 @@ mod tests {
         assert_eq!(part("a-b-00002-of-00003.gguf"), ("a-b", 2, 3));
         assert_eq!(part("a-of-b.gguf"), ("a-of-b", 1, 1));
         assert_eq!(part("é-00001-of-00002.GGUF"), ("é", 1, 2));
+    }
+    /// The page asks for every model. Once the family of the first one was taken for all of them.
+    #[test] fn each_model_has_its_own_picture_reader() {
+        let d = std::env::temp_dir().join(format!("pyroclast-ui-{}-eyes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (name, words, reader) in [("a", "joyai-llm", "deepseek41v"), ("b", "qwen35", "qwen3vl_merger"), ("c", "llama4", "muse-glimmer-1.5"), ("d", "qwen35", "")] {
+            let dir = d.join(name).join("it"); // the engine also looks one folder up
+            std::fs::create_dir_all(&dir).unwrap();
+            with(&dir.join("model.gguf"), "tokenizer.ggml.pre", words);
+            if !reader.is_empty() { with(&dir.join("mmproj-model.gguf"), "clip.projector_type", reader); }
+        }
+        for (name, want) in [("a", true), ("b", true), ("c", true), ("a", true)] {
+            let found = crate::eyes_file(&args(&d.join(name).join("it").join("model.gguf").to_string_lossy()).unwrap());
+            assert_eq!(found.is_some_and(|f| f.starts_with(d.join(name))), want, "{name}");
+        }
+        let none = crate::eyes_file(&args(&d.join("d").join("it").join("model.gguf").to_string_lossy()).unwrap());
+        assert!(none.is_none_or(|f| !f.starts_with(d.join("d"))));
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn finds_models_and_says_what_is_wrong() {
         let d = std::env::temp_dir().join(format!("pyroclast-ui-{}-scan", std::process::id()));
