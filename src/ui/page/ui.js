@@ -11,8 +11,8 @@ const time = s => s < 60 ? `${s < 10 ? s.toFixed(1) : Math.round(s)} s` : `${Mat
 const gib = b => b / 2 ** 30;
 const size = b => gib(b) >= 1 ? `${gib(b).toFixed(1)} GiB` : `${Math.max(1, Math.round(b / 2 ** 20))} MiB`;
 
-const MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono"), still = matchMedia("(prefers-reduced-motion: reduce)");
-let state = null, models = [], scanning = false, folders = [], options = null, network = null;
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+let state = null, models = [], scanning = false, folders = [], options = null;
 
 // ---------------------------------------------------------------- questions to the program
 async function get(path) { const r = await fetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
@@ -146,118 +146,28 @@ function meters(at, list) {
   keep(at, list.filter(x => x && x[1] != null && !isNaN(x[1])), x => el("div", "", el("dt", "", x[0]), el("dd", "", bar()), el("dd")), (e, x) => { fillBar(e.children[1].firstChild, x[1], x[3]); put(e.children[2], x[2]); });
 }
 
-/// What was learnt from the chats, as a fire: the more, the higher it burns. Its outline is real: a place for every layer of the model, from
-/// left to right, and how many of the layer's experts did half of the work (white), 80% of it, 95%, and all of it (dark). Without experts on
-/// the SSD nothing is learnt, and there is no fire.
-const FLAMES = [["#54210f", "#2b1812"], ["#b5420e", "#6e2a10"], ["#ff8b30", "#d9581c"], ["#fff2e2", "#ffc684"]];
-const GROWN = 8000; // tokens until it burns at its full height
-let learnt = null;
-function drawLearnt(s) {
-  const l = s.engine === "ready" ? s.learnt : null;
-  show($("learnt-panel"), !!l);
-  if (!l) { learnt = null; return; }
-  if (!learnt || learnt.name !== s.name || learnt.now.length !== l.fire.length) learnt = { name: s.name, now: l.fire.map(() => [0, 0, 0, 0]), clock: 0, wind: 0, rest: 0, embers: [] };
-  const high = l.tokens ? .3 + .7 * Math.sqrt(Math.min(1, l.tokens / GROWN)) : 0;
-  learnt.to = l.fire.map((_, i) => [3, 2, 1, 0].map(k => {
-    const at = j => l.fire[Math.max(0, Math.min(l.fire.length - 1, j))][k];
-    return ((at(i - 1) + 2 * at(i) + at(i + 1)) / 4 / l.experts) ** .8 * high;
-  }));
-  learnt.writing = s.doing === "writing";
-  const t = l.there, words = l.tokens * .75, about = words < 1000 ? Math.max(10, Math.round(words / 10) * 10) : Math.round(words / 100) * 100;
-  put($("learnt-note"), l.tokens ? `from about ${num(about)} words so far` : "nothing yet");
-  put($("learnt-text"), t ? `${Math.round(100 * t[0])}% of what you usually need was ready at this start.` : l.tokens ? "It is learning. The next start will be faster." : "It starts to learn with your first message.");
-  meters($("learnt-there"), [["Ready with learning", t ? t[0] : 0, t ? `${Math.round(100 * t[0])}%` : "after the next start"], ["Without it", t ? t[1] : 0, t ? `${Math.round(100 * t[1])}%` : "after the next start", "old"]]);
+
+/// The Basalt server (10.0.0.106:8090), polled every two seconds so that the two BASALT boxes have something to show. Its
+/// /metrics comes through our own program, which takes it from the server and trims it, because the server sends no
+/// cross-origin headers of its own.
+let basalt = null;
+async function lookBasalt() {
+  try { const m = await get("/api/basalt"); basalt = m && m.ok ? m : null; } catch { basalt = null; }
+  setTimeout(lookBasalt, 2000);
 }
-function burn(dt) {
-  const m = learnt, c = $("learnt"), W = c.clientWidth, H = c.clientHeight, k = devicePixelRatio || 1;
-  if (!m || !W || (m.rest += dt) < .032) return; // 30 pictures a second are enough
-  dt = Math.min(.1, m.rest); m.rest = 0;
-  if (c.width !== Math.round(W * k) || c.height !== Math.round(H * k)) { c.width = Math.round(W * k); c.height = Math.round(H * k); }
-  m.wind += ((m.writing ? 1 : 0) - m.wind) * (1 - Math.exp(-dt / 1.2));
-  if (!still.matches) m.clock += dt * (.55 + .9 * m.wind);
-  const g = c.getContext("2d"), n = m.now.length, T = m.clock, soft = still.matches ? 1 : 1 - Math.exp(-dt / .9);
-  g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, W, H);
-  m.now.forEach((v, i) => v.forEach((x, j) => v[j] = x + (m.to[i][j] - x) * soft));
-  const tops = [];
-  FLAMES.forEach(([light, dark], j) => {
-    const p = m.now.map((v, i) => {
-      const x = (i + .5) / n, side = Math.min(1, Math.min(x, 1 - x) / .07), sway = 1 + (.035 + .035 * m.wind) * (Math.sin(T * 1.7 + i * .8 + j * .7) + Math.sin(T * 2.6 - i * .45 + j * 1.9));
-      return [x * W, H - (H - 16) * v[j] * sway * Math.sqrt(side * (2 - side))];
-    });
-    tops.push(p);
-    const line = new Path2D(); line.moveTo(0, H);
-    let a = [0, H]; for (const b of p) { line.quadraticCurveTo(a[0], a[1], (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); a = b; }
-    line.quadraticCurveTo(a[0], a[1], (a[0] + W) / 2, (a[1] + H) / 2); line.lineTo(W, H);
-    g.strokeStyle = light; g.lineJoin = "round";
-    g.globalAlpha = .012 + .004 * j;
-    for (let wide = 30; wide > 0; wide -= 2) { g.lineWidth = wide; g.stroke(line); } // the glow
-    g.globalAlpha = 1;
-    const f = g.createLinearGradient(0, Math.min(...p.map(q => q[1])), 0, H); f.addColorStop(0, light); f.addColorStop(1, dark);
-    line.closePath(); g.fillStyle = f; g.fill(line);
-  });
-  if (!still.matches && Math.random() < dt * 9 * m.wind && m.embers.length < 40) { const q = tops[1][2 + Math.random() * (n - 4) | 0]; m.embers.push({ x: q[0], y: q[1], up: 16 + Math.random() * 22, side: Math.random() * 6.3, age: 0, life: 1.6 + Math.random() * 1.6 }); }
-  m.embers = m.embers.filter(e => (e.age += dt) < e.life);
-  for (const e of m.embers) {
-    e.y -= e.up * dt; e.x += Math.sin(e.side + e.age * 2.2) * 9 * dt;
-    g.globalAlpha = Math.sin(Math.PI * e.age / e.life); g.fillStyle = "#ffb066"; g.beginPath(); g.arc(e.x, e.y, 1.6, 0, 7); g.fill();
-  }
-  g.globalAlpha = 1;
-}
-/// The last minute as two curves that move on by themselves, reading and writing, each with a scale of its own. They run a little late, so
-/// that the next number is always there before it is needed. How fast a prompt was read is only known when that is done: until then a low
-/// mark says that it is being read, then the curve grows out of it.
-const PASTS = [
-  { id: "read-past", at: 2, step: 500, line: "#4fa3e0", fill: ["rgb(79 163 224 / .5)", "rgb(63 143 208 / .1)"], mark: "#2f6590", what: "reading" },
-  { id: "write-past", at: 3, step: 50, line: "#ffa04d", fill: ["rgb(255 160 77 / .55)", "rgb(217 88 28 / .12)"], what: "writing" }];
-let pointed = null, offset = null; // where the mouse is, from 0 to 1, in both; the program's clock minus ours
-function drawPast(o, now) {
-  const c = $(o.id), W = c.clientWidth, H = c.clientHeight, k = devicePixelRatio || 1;
-  if (!W || !state || offset == null) return;
-  if (c.width !== Math.round(W * k) || c.height !== Math.round(H * k)) { c.width = Math.round(W * k); c.height = Math.round(H * k); }
-  const g = c.getContext("2d"), right = W - 50, top = 8, low = H - 5, end = now + offset - 1.6, past = state.past;
-  // numbers that came later grow to their height, all others are there at once
-  const seen = o.seen || new Map(); o.seen = new Map();
-  for (const p of past) { const to = p[o.at] || 0, had = seen.get(p[0]); o.seen.set(p[0], had == null || still.matches ? to : had + (to - had) * .13); }
-  const v = p => o.seen.get(p[0]), peak = Math.max(0, ...past.map(p => p[o.at] || 0));
-  if (!o.scale || peak > o.scale || peak < o.scale - 1.3 * o.step) o.scale = Math.max(o.step, Math.ceil(peak / o.step) * o.step); // some slack, or it would go up and down
-  o.most = o.most ? o.most + (o.scale - o.most) * (still.matches ? 1 : .08) : o.scale;
-  const x = t => right - (end - t) / 60 * right, y = n => low - (low - top) * n / o.most;
-  g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, W, H);
-  g.font = "12px " + MONO; g.fillStyle = "#a89488"; g.strokeStyle = "#4a382e"; g.lineWidth = 1;
-  for (const n of [o.scale, o.scale / 2, 0]) { const h = Math.round(y(n)) + .5; if (h < 0) continue; g.beginPath(); g.moveTo(0, h); g.lineTo(right, h); g.stroke(); g.fillText(num(n), right + 8, h + 4); }
-  g.save(); g.beginPath(); g.rect(0, 0, right, H); g.clip();
-  if (o.mark) { g.fillStyle = o.mark; past.forEach((p, i) => { if (p[1]) { const a = x(p[0]), b = x(past[i + 1] ? past[i + 1][0] : p[0] + .4); g.fillRect(a, low - 5, b - a + .5, 5); } }); }
-  // a smooth curve through every number that never goes above or below them
-  const dots = past.map(p => [x(p[0]), y(v(p))]);
-  if (dots.length > 1) {
-    const line = new Path2D();
-    const steep = i => (dots[i + 1][1] - dots[i][1]) / Math.max(.01, dots[i + 1][0] - dots[i][0]);
-    const lean = dots.map((d, i) => { if (!i || i === dots.length - 1) return 0; const a = steep(i - 1), b = steep(i); return a * b <= 0 ? 0 : 2 * a * b / (a + b); });
-    line.moveTo(...dots[0]);
-    for (let i = 1; i < dots.length; i++) {
-      const [ax, ay] = dots[i - 1], [bx, by] = dots[i], w = (bx - ax) / 3;
-      line.bezierCurveTo(ax + w, ay + lean[i - 1] * w, bx - w, by - lean[i] * w, bx, by);
-    }
-    const area = new Path2D(line), last = dots[dots.length - 1];
-    area.lineTo(last[0], low); area.lineTo(dots[0][0], low);
-    const fill = g.createLinearGradient(0, top, 0, low);
-    fill.addColorStop(0, o.fill[0]); fill.addColorStop(1, o.fill[1]);
-    g.fillStyle = fill; g.fill(area);
-    // the line only where there is something
-    g.beginPath(); g.rect(0, 0, right, low - 1); g.clip();
-    g.strokeStyle = o.line; g.lineWidth = 2; g.stroke(line);
-  }
-  g.restore();
-  const note = $(o.id + "-note");
-  if (pointed == null || !past.length) { put(note, ""); return; }
-  const t = end - 60 * (1 - Math.min(1, pointed * W / right)), p = past.reduce((a, b) => Math.abs(b[0] - t) < Math.abs(a[0] - t) ? b : a), near = Math.abs(p[0] - t) < 2.5;
-  g.strokeStyle = "#a89488"; g.lineWidth = 1; g.beginPath(); g.moveTo(x(t), top); g.lineTo(x(t), low); g.stroke();
-  if (near && p[o.at] > 0) { g.fillStyle = "#fff4ec"; g.beginPath(); g.arc(x(p[0]), y(v(p)), 4, 0, 7); g.fill(); }
-  put(note, `${Math.max(0, Math.round(end - t))} s ago: ${near && p[o.at] > 0 ? `${speed(p[o.at])} tokens/s` : near && p[o.at] == null ? o.what : `not ${o.what}`}`);
-}
-for (const o of PASTS) {
-  $(o.id).onmousemove = e => { const r = $(o.id).getBoundingClientRect(); pointed = (e.clientX - r.left) / r.width; };
-  $(o.id).onmouseleave = () => { pointed = null; };
+/// The two BASALT boxes: Basalt's live numbers as big digits, the same style as the Reading and Writing panels above. While
+/// Basalt is reading or writing they show the speed of the moment; otherwise they show the speed of its last prompt or answer.
+function drawBasalt() {
+  const b = basalt, l = b && b.live, last = b && b.last;
+  const reading = b && b.state === "reading", writing = b && b.state === "generating";
+  const readNow = reading && l && l.prefill > 0 ? l.prefill : 0;
+  const writeNow = writing && l && l.tok_s > 0 ? l.tok_s : 0;
+  const lastRead = last && last.prompt > last.reused && last.ms > 0 ? (last.prompt - last.reused) / last.ms * 1000 : 0;
+  const lastWrite = last && last.decode > 0 ? last.decode : 0;
+  big($("read-basalt-big"), readNow || lastRead, !readNow);
+  big($("write-basalt-big"), writeNow || lastWrite, !writeNow);
+  put($("read-basalt-text"), !b ? "The Basalt server is not answering." : reading ? `Reading the prompt, ${count(l.prompt)} tokens so far` : last && last.prompt > 0 ? `Last prompt: ${count(last.prompt - last.reused)} new tokens of ${count(last.prompt)} (${count(last.reused)} remembered)` : "");
+  put($("write-basalt-text"), !b ? "" : writing ? `Now: ${count(l.generated)} tokens` : last && last.out > 0 ? `Last answer: ${count(last.out)} tokens` : "");
 }
 
 /// A lane for every agent: what it is doing, how fast it gets its words, how long its chat is.
@@ -279,8 +189,7 @@ function drawDetails(s) {
   const live = s.engine === "ready", p = s.pc, busy = s.doing !== "idle";
   show($("agents-panel"), live && s.slots > 1);
   if (live && s.slots > 1) drawAgents(s);
-  show($("pasts"), live);
-  drawLearnt(s);
+  show($("pasts"), live || !!basalt);
   // while it loads, the panel at the top says all there is
   show($("verdict"), live && !!s.verdict);
   if (live && s.verdict && settled("verdict", s.verdict[1], { else: 1500 })) {
@@ -361,58 +270,12 @@ function draw() {
   put($("write-text"), writing ? `Now: ${num(s.tokens)} tokens` : l.write ? `Last answer: ${num(l.write[0])} tokens` : "");
 
   drawDetails(s);
-  drawConnect(s);
+  drawBasalt();
+  show($("connect"), s.engine === "ready");
+  put($("address"), `http://127.0.0.1:${s.port}/v1`);
 }
-/// Where other programs reach the model, and the switch for other devices.
-function drawConnect(s) {
-  const m = modelOf(s), can = m && m.ok && !foreign();
-  const ips = network && Array.isArray(network.ips) ? network.ips : [];
-  const live = s.engine === "ready";
-  const loading = s.engine === "loading";
-  const on = live ? !!s.lan : !!(m && m.chosen.lan === "on");
-  $("lan-panel").classList.toggle("live", on);
-  put($("lan-state"), on ? "On" : "Off");
-  showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
-  if (!can) {
-    $("lan-toggle").disabled = true;
-    put($("lan-toggle"), "Enable LAN access");
-    put($("lan-note"), foreign() ? "This model was started in another way." : "Choose a model first.");
-    return;
-  }
-  const canSwitch = live ? !!s.lan_control : !loading && !!can;
-  $("lan-toggle").disabled = !canSwitch;
-  put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
-  put($("lan-note"), loading ? "Wait for the model to finish loading." : live && !s.lan_control ? "It was started with --bind, which decides this." : on && live && !ips.length ? "This PC has no address in a network." : on ? "Other devices in your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
-}
-function showAddresses(urls) {
-  const at = $("lan-address-list"), key = urls.join("|");
-  if (at.dataset.key === key) return;
-  at.dataset.key = key;
-  if (!urls.length) { at.replaceChildren(el("li", "dim", "LAN IP not found.")); return; }
-  at.replaceChildren(...urls.map(url => {
-    const copy = button("Copy", "small", () => {});
-    copy.onclick = async () => {
-      try { await navigator.clipboard.writeText(url); put(copy, "Copied"); setTimeout(() => put(copy, "Copy"), 1500); }
-      catch (e) { complain("The browser does not let this page copy. Mark the text and press Ctrl+C."); }
-    };
-    return el("li", "", el("code", "", url), copy);
-  }));
-}
-$("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
-  const m = modelOf(state);
-  if (!m) return;
-  const on = $("lan-panel").classList.contains("live");
-  await post("/api/lan", { id: m.id, on: !on });
-  await loadNetwork();
-  await loadModels();
-  await look();
-});
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));
-
-async function loadNetwork() {
-  try { network = await get("/api/network"); draw(); } catch (e) { /* keep what was shown before */ }
-}
 
 let looking = false, lost = 0;
 async function look() {
@@ -420,8 +283,6 @@ async function look() {
   looking = true;
   try {
     state = await get("/api/state");
-    const o = state.clock - performance.now() / 1000;
-    offset = offset == null || Math.abs(o - offset) > 1 ? o : offset + (o - offset) * .1;
     if (lost > 1) complain("");
     lost = 0;
     draw();
@@ -598,7 +459,7 @@ $("link-copy").onclick = async () => {
 // The harder the graphics card works, the more of them glow. While a prompt is read a wave runs through them, while Pyroclast writes
 // sparks fly, the more the faster it writes. At rest it flickers slowly, with a spark now and then.
 const field = $("field");
-const FIRE = [[.56, 46, 35, 29], [.69, 138, 59, 22], [.84, 217, 88, 28], [1, 255, 160, 77], [1.5, 255, 244, 236]]; // heat and colour
+const FIRE = [[.56, 14, 26, 14], [.69, 28, 107, 56], [.84, 0, 255, 65], [1, 125, 255, 176], [1.5, 217, 255, 226]]; // heat and colour
 // Whatever moves has a clock of its own that only runs on, now faster, now slower. Time since the start times a speed would jump whenever the
 // speed changes, and the more the longer the page is open.
 let dots = [], wide = 1, heat = { load: 0, wave: 0, sparks: 0 }, wave = 0, shine = -20, haste = 20, at = 0;
@@ -612,7 +473,7 @@ function lay() {
   for (let y = 6; y < h; y += 13) for (let x = from; x < w - 4; x += 13) dots.push({ x, y, u: (x - from) / wide, noise: (random() + random() + random() - 1.5) * .32, pace: .6 + random() * 1.6, phase: random() * 6.3, hot: 0, spark: 0 });
 }
 function colour(v) {
-  if (v <= FIRE[0][0]) return "rgb(46 35 29)";
+  if (v <= FIRE[0][0]) return "rgb(14 26 14)";
   for (let i = 1; i < FIRE.length; i++) if (v < FIRE[i][0] || i === FIRE.length - 1) {
     const a = FIRE[i - 1], b = FIRE[i], p = Math.min(1, (v - a[0]) / (b[0] - a[0]));
     return `rgb(${a[1] + (b[1] - a[1]) * p | 0} ${a[2] + (b[2] - a[2]) * p | 0} ${a[3] + (b[3] - a[3]) * p | 0})`;
@@ -661,13 +522,11 @@ function frame(ms) {
   flow(performance.now());
   if (page === "chat") glide(dt);
   if (page !== "status") return;
-  for (const b of [$("read-big"), $("write-big")]) {
+  for (const b of [$("read-big"), $("write-big"), $("read-basalt-big"), $("write-basalt-big")]) {
     if (b.now == null) continue;
     b.now = still.matches || Math.abs(b.to - b.now) < .5 ? b.to : b.now + (b.to - b.now) * (1 - Math.exp(-dt / .25));
     drawBig(b);
   }
-  if (!$("pasts").hidden) for (const o of PASTS) drawPast(o, performance.now() / 1000);
-  if (!$("learnt-panel").hidden) burn(dt);
 }
 
 // ---------------------------------------------------------------- start
@@ -682,7 +541,7 @@ addEventListener("DOMContentLoaded", () => {
   lay();
   turn();
   if (page !== "models" && page !== "settings") loadModels();
-  loadNetwork();
   run();
+  lookBasalt();
   requestAnimationFrame(frame);
 });

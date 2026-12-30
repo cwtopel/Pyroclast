@@ -462,7 +462,7 @@ fn chat(a: &Args) -> Result<(), String> {
     } else {
         let mut ids = vec![tok::BOS];
         if let Some(s) = a.str("system") { ids.push(tok::SYS); ids.extend(tk.encode(s)); ids.push(tok::SYS_END); }
-        let eff = a.str("effort").unwrap_or("low");
+        let eff = a.str("effort").unwrap_or("high");
         if eff != "none" { ids.push(tok::SETTINGS); ids.extend(tk.encode(&format!("{{\"reasoning_effort\": \"{eff}\"}}"))); ids.push(tok::SETTINGS_END); }
         ids.push(tok::INST);
         if let Some(f) = a.str("picture") {
