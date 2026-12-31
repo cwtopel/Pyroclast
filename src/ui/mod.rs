@@ -3,6 +3,7 @@
 //
 // The page can start programs and read file names, so nobody else may use it: it listens on 127.0.0.1 only, `allowed` refuses other
 // web pages, and models are named by an id from our own scan, never by a path.
+mod basalt;
 mod chats;
 mod connect;
 mod fetch;
@@ -278,6 +279,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
     let done = |r: Result<(), String>| r.map(|_| "{}".to_string());
     Some(match (method, path) {
         ("GET", "/api/state") => Ok(watch::state(ui)),
+        ("GET", "/api/basalt") => basalt::metrics(),
         ("POST", "/api/closed") => { *ui.asked.lock().unwrap() = None; Ok("{}".into()) }
         ("GET", "/api/open") => Ok(format!("{{\"ui\":\"pyroclast\",\"open\":{}}}", watch::open(ui))),
         ("GET", "/api/models") => {

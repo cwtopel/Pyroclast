@@ -527,7 +527,7 @@ function warm(block, m, now) {
       if (to <= cut) continue;
       const piece = node.data.slice(cut - from, to - from), hot = Math.max(0, 1 - (now - at) / COOL);
       if (piece) {
-        if (hot > 0) { const s = el("span", "", piece); s.style.color = `color-mix(in srgb, #ffb066 ${Math.round(100 * hot)}%, currentColor)`; s.style.opacity = Math.min(1, 1.6 * (1 - hot)).toFixed(2); parts.push(s); } else parts.push(piece);
+        if (hot > 0) { const s = el("span", "", piece); s.style.color = `color-mix(in srgb, #7dffb0 ${Math.round(100 * hot)}%, currentColor)`; s.style.opacity = Math.min(1, 1.6 * (1 - hot)).toFixed(2); parts.push(s); } else parts.push(piece);
       }
       cut = Math.max(cut, to);
       if (cut >= end) break;

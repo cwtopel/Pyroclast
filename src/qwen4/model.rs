@@ -160,9 +160,10 @@ fn nearest(sort: Sort, t: [u32; 3]) -> Option<usize> {
 /// Which way the experts of a file with i-quants are read, see iq.rs. Those of another kind of file, which only a draft head may
 /// have, are rounded into IQ3_S's codebook.
 fn form(t: &Tensor) -> usize { iq::form(t.ty).unwrap_or(iq::FOUR) }
-/// Accepted table types: the build's native one plus Q8_0 and BF16.
-fn ple_ty_ok(ty: u32, four: bool, nv: bool) -> Result<PleKind, String> {
-    let (native, name) = if nv { (gguf::F8, "F8") } else if four { (gguf::IQ4_NL, "IQ4_NL") } else { (gguf::Q8_0, "Q8_0") };
+/// Accepted table types: the build's native one plus Q8_0 and BF16. In a file with i-quants the table is IQ4_NL (18 bytes per
+/// 32 values, an f16 scale and 4 bits each): the native kernel reads it as its own, because that is what the file has.
+fn ple_ty_ok(ty: u32, four: bool, nv: bool, iq: bool) -> Result<PleKind, String> {
+    let (native, name) = if nv { (gguf::F8, "F8") } else if four || iq { (gguf::IQ4_NL, "IQ4_NL") } else { (gguf::Q8_0, "Q8_0") };
     if ty == native { return Ok(PleKind::Native); }
     if ty == gguf::Q8_0 { return Ok(PleKind::Q8); }
     if ty == gguf::BF16 { return Ok(PleKind::Bf16); }
@@ -632,7 +633,7 @@ impl Model {
         let four = !nv && !iq && ty != gguf::Q8_0;
         if NEXT && !four { return Err(format!("blk.0.ffn_gate_exps.weight: type {ty} is not supported here")); } // it has kernels for UD-Q4_K_XL, and those of any.rs
         let t = g.tensor("per_layer_token_embd.weight").map_err(|e| format!("{e}: if it is in a file of its own, name that with --ple"))?;
-        let kind = ple_ty_ok(t.ty, four || iq, nv)?;
+        let kind = ple_ty_ok(t.ty, four || iq, nv, iq)?;
         if t.dims != [PLE_W, PLE_ROWS] { return Err(format!("per_layer_token_embd.weight: expected {PLE_W} x {PLE_ROWS}, found {:?}", t.dims)); }
         Ok((four, nv, iq, kind))
     }
@@ -668,7 +669,9 @@ impl Model {
     /// The n-gram table where it lies in the file.
     pub fn table(g: &Gguf) -> Result<Rows, String> {
         let t = g.tensor("per_layer_token_embd.weight")?;
-        Rows::open(Place { path: g.paths[t.file].clone(), off: t.off, row: t.bytes_of(PLE_W), rows: PLE_ROWS })
+        // a file with i-quants has its table as IQ4_NL: 18 bytes per 32 values, which the native kernel reads as its own
+        let row = if t.ty == gguf::IQ4_NL { PLE_W / 32 * 18 } else { t.bytes_of(PLE_W) };
+        Rows::open(Place { path: g.paths[t.file].clone(), off: t.off, row, rows: PLE_ROWS })
     }
     /// `rows`: the n-gram table, if it is to stay on the SSD.
     pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>) -> Result<Model, String> {
@@ -956,11 +959,12 @@ mod tests {
     #[test]
     fn ple_types_by_build() {
         for (four, nv, native, native_kind) in [(true, false, gguf::IQ4_NL, PleKind::Native), (false, false, gguf::Q8_0, PleKind::Native), (false, true, gguf::F8, PleKind::Native)] {
-            assert_eq!(ple_ty_ok(native, four, nv).unwrap(), native_kind);
-            assert_eq!(ple_ty_ok(gguf::Q8_0, four, nv).unwrap(), if native == gguf::Q8_0 { PleKind::Native } else { PleKind::Q8 });
-            assert_eq!(ple_ty_ok(gguf::BF16, four, nv).unwrap(), PleKind::Bf16);
+            assert_eq!(ple_ty_ok(native, four, nv, false).unwrap(), native_kind);
+            assert_eq!(ple_ty_ok(gguf::IQ4_NL, false, false, true).unwrap(), PleKind::Native); // a file with i-quants has its table as IQ4_NL
+            assert_eq!(ple_ty_ok(gguf::Q8_0, four, nv, false).unwrap(), if native == gguf::Q8_0 { PleKind::Native } else { PleKind::Q8 });
+            assert_eq!(ple_ty_ok(gguf::BF16, four, nv, false).unwrap(), PleKind::Bf16);
             for bad in [7u32, gguf::F16, gguf::F32, gguf::Q4_K, gguf::NVFP4] {
-                let e = ple_ty_ok(bad, four, nv).unwrap_err();
+                let e = ple_ty_ok(bad, four, nv, false).unwrap_err();
                 assert!(e.contains("allowed types") && e.contains("Q8_0") && e.contains("BF16"), "{e}");
             }
         }
