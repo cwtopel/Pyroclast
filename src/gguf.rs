@@ -125,10 +125,10 @@ impl Rd<'_> {
 }
 
 /// One GGUF v3 file only, without the other parts of a split model: the file, its metadata, its tensors.
-fn open_one(path: &Path) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> { open_part(path, None) }
-/// The same for a file of which only the beginning is there. `whole`: the size it has when it is complete.
-fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
-    let f = open_raw(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn open_one(path: &Path) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> { open_part_with(path, None, false) }
+/// The same, optionally through the page cache (for picture readers, which stream their layers from the file).
+fn open_part_with(path: &Path, whole: Option<u64>, cached: bool) -> Result<(File, HashMap<String, Value>, Vec<Tensor>), String> {
+    let f = if cached { File::open(path) } else { open_raw(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
     let size = match whole { Some(n) => n, None => f.metadata().map_err(|e| e.to_string())?.len() };
     let mut r = Rd::new(&f);
     if r.bytes(4)? != b"GGUF" || r.u32()? != 3 { return Err(format!("{}: not a GGUF v3 file", path.display())); }
@@ -227,6 +227,32 @@ pub fn draft_near(dir: &Path, is: impl Fn(&str) -> bool, fits: impl Fn(&Gguf) ->
 }
 fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
+/// Where parts of a split model may lie if they are not beside the others: folders with models on other drives, for example.
+static PLACES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+pub fn look_also(folders: Vec<PathBuf>) { *PLACES.lock().unwrap() = folders; }
+/// The parts that are missing among `own`, from the folders of `look_also` and those in them: files with the same name but for the number.
+pub fn elsewhere(own: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, deep: usize, take: &mut dyn FnMut(PathBuf)) {
+        let mut list: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| !name_of(p).starts_with('.')).collect();
+        list.sort();
+        for p in list { if p.is_dir() { if deep > 0 { walk(&p, deep - 1, take); } } else { take(p); } }
+    }
+    let part = |p: &Path| { let n = name_of(p); let stem = n.get(..n.len().saturating_sub(5)).filter(|_| n.to_lowercase().ends_with(".gguf"))?; split_part(stem).map(|(a, i, of)| (a.to_string(), i, of)) };
+    let Some((name, _, of)) = own.first().and_then(|p| part(p)) else { return vec![] };
+    let mut there: Vec<usize> = own.iter().filter_map(|p| part(p)).map(|p| p.1).collect();
+    let mut found = vec![];
+    if there.len() < of { for d in PLACES.lock().unwrap().clone() { walk(&d, 4, &mut |p| if let Some((n, i, o)) = part(&p) { if n == name && o == of && !there.contains(&i) { there.push(i); found.push(p); } }); } }
+    found
+}
+/// The folder with the model, given one that itself holds only what belongs to a model, such as its picture reader: the one folder in it that has a model.
+pub fn folder_of_model(path: PathBuf) -> Result<PathBuf, String> {
+    let has = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| { let n = e.file_name().to_string_lossy().to_lowercase(); n.ends_with(".gguf") && !is_companion(&n) && !is_table_name(&n) });
+    if !path.is_dir() || has(&path) { return Ok(path); }
+    let mut inner: Vec<PathBuf> = std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && has(p)).collect();
+    inner.sort();
+    match inner.len() { 0 => Ok(path), 1 => Ok(inner.remove(0)), _ => Err(format!("{} has several models in it. Please name one of its folders: {}", path.display(), inner.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(", "))) }
+}
+
 /// The parts of a model given a .gguf file or a folder.
 fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
     // Only an existing numbered file selects siblings. A missing path must not open another model.
@@ -244,19 +270,28 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
         v.retain(|p| !is_adapter(p));
     }
     v.sort();
-    if v.is_empty() { Err(format!("no .gguf file in {}", dir.display())) } else { Ok(v) }
+    if v.is_empty() { return Err(format!("no .gguf file in {}", dir.display())); }
+    v.extend(elsewhere(&v));
+    Ok(v)
 }
 
 impl Gguf {
-    pub fn open(path: &Path) -> Result<Gguf, String> { Gguf::of(shards(path)?.into_iter().map(|p| (p, None)).collect()) }
+    pub fn open(path: &Path) -> Result<Gguf, String> { Self::open_with(path, false) }
+    /// Opens through the page cache. Used for picture readers, which stream their layers from the file instead of staying in RAM.
+    pub fn open_cached(path: &Path) -> Result<Gguf, String> { Self::open_with(path, true) }
+    fn open_with(path: &Path, cached: bool) -> Result<Gguf, String> {
+        let list = shards(path)?;
+        Gguf::of_with(list.into_iter().map(|p| (p, None)).collect(), cached)
+    }
     /// A model of which only the beginnings of its files are here, each with the size of the whole file: enough to say whether it can run,
     /// not to load it.
     pub fn beginnings(list: Vec<(PathBuf, u64)>) -> Result<Gguf, String> { Gguf::of(list.into_iter().map(|(p, n)| (p, Some(n))).collect()) }
-    fn of(list: Vec<(PathBuf, Option<u64>)>) -> Result<Gguf, String> {
+    fn of(list: Vec<(PathBuf, Option<u64>)>) -> Result<Gguf, String> { Gguf::of_with(list, false) }
+    fn of_with(list: Vec<(PathBuf, Option<u64>)>, cached: bool) -> Result<Gguf, String> {
         let first = list.first().ok_or("no file")?;
         let mut g = Gguf { meta: HashMap::new(), tensors: HashMap::new(), files: vec![], paths: list.iter().map(|p| p.0.clone()).collect(), dir: first.0.parent().unwrap().into() };
         for (fi, (p, whole)) in list.iter().enumerate() {
-            let (f, meta, tensors) = open_part(p, *whole)?;
+            let (f, meta, tensors) = open_part_with(p, *whole, cached)?;
             for (k, v) in meta { g.meta.entry(k).or_insert(v); }
             for mut t in tensors {
                 t.file = fi;
@@ -409,6 +444,27 @@ mod tests {
         std::fs::write(path, b).unwrap();
     }
 
+    #[test] fn parts_and_models_in_other_folders() {
+        let d = std::env::temp_dir().join(format!("pyroclast-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |p: &str| { let p = d.join(p); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(&p, b"x").unwrap(); p };
+        let one = put("sata/M-Q4_K-00001-of-00003.gguf");
+        let (two, _, _) = (put("nvme/deep/M-Q4_K-00002-of-00003.gguf"), put("nvme/N-Q4_K-00003-of-00003.gguf"), put("nvme/M-Q4_K-00003-of-00004.gguf"));
+        assert!(elsewhere(&[one.clone()]).is_empty()); // nowhere to look
+        look_also(vec![d.join("nvme"), d.join("sata")]);
+        assert_eq!(elsewhere(&[one.clone()]), [two.clone()]);
+        assert_eq!(shards(&one).unwrap(), [one.clone(), two]);
+        assert!(elsewhere(&[put("sata/Whole.gguf")]).is_empty());
+        look_also(vec![]);
+        // a folder with only the picture reader stands for the one model in it
+        put("up/mmproj-BF16.gguf"); put("up/MXFP4/A-00001-of-00002.gguf"); put("up/MTP/mtp-A.gguf");
+        assert_eq!(folder_of_model(d.join("up")).unwrap(), d.join("up").join("MXFP4"));
+        put("up/Q8_0/A.gguf");
+        assert!(folder_of_model(d.join("up")).unwrap_err().ends_with("MXFP4, Q8_0"));
+        put("up/B.gguf");
+        assert_eq!(folder_of_model(d.join("up")).unwrap(), d.join("up"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
     #[test]
     fn ones_at_the_end_of_a_size_mean_nothing() {
         let d = temp_dir("ones");

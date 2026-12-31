@@ -18,6 +18,15 @@ const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/gturn.h
 pub const MOST: usize = 15;
 const AHEAD: usize = 2; // guesses that are queued before it is known whether the ones before them are worth it
 
+/// How likely a guess and all before it have to be right: `bar` for the row to go on, and `ready` for one that is worked out anyway, because it was
+/// queued ahead: it costs nothing more, as long as there are no more than `narrow` guesses, with which a pass still has the faster kernels.
+#[derive(Clone, Copy)]
+pub struct Eager { pub bar: f32, pub ready: f32, pub ahead: usize, pub narrow: usize }
+impl Eager {
+    /// Without the difference. For the 26B, whose passes take a third of the time: there every further guess costs as much as it brings.
+    pub fn plain(bar: f32) -> Eager { Eager { bar, ready: bar, ahead: AHEAD, narrow: MOST } }
+}
+
 struct Layer { norm: Ptr, q_norm: Ptr, post: Ptr, ffn_norm: Ptr, ffn_post: Ptr, q: Mat, out: Mat, pair: [Mat; 2], down: Mat, scale: f32 }
 #[derive(Clone, Copy)]
 struct Kernels { put: Kernel, enter: Kernel, mix: Kernel, ffn: Kernel, turn: Kernel, prep: [Kernel; 5], look: [Kernel; 5], join: [Kernel; 5], top: Kernel, list: Kernel, draw: Kernel }
@@ -37,7 +46,8 @@ unsafe impl Sync for Draft {}
 /// What the model lends its draft model for a row of guesses.
 pub struct Lent<'a> {
     pub s: &'a Stream, /// hands the GPU what is queued
-    pub flush: &'a dyn Fn(), /// queues the word of the token at the first address, FP32, to the second
+    pub flush: &'a dyn Fn(), /// see stamps.rs
+    pub stamp: &'a dyn Fn(&'static str), /// queues the word of the token at the first address, FP32, to the second
     pub word: &'a dyn Fn(Ptr, Ptr), /// what went into the output matrix for the token before, and whether that is FP32
     pub state: (Ptr, bool), /// the arguments of its last layers' attention, near and far, for one token
     pub keys: [Attn; 2], /// in which form the layers far keep them
@@ -96,12 +106,14 @@ impl Draft {
     fn step(&self, l: &Lent, i: usize, pos: usize, sp: &Sampling, u: f32) {
         let (s, k, sc) = (l.s, &self.k, &self.sc);
         let ids = sc.ids + (i * 4) as Ptr;
+        (l.stamp)("-before a guess");
         (l.word)(ids, sc.word);
         let (state, whole) = if i == 0 { l.state } else { (sc.next, true) };
         s.launch(k.enter, ((self.wide / 256) as u32, 1), 256, &Enter { word: sc.word, state, x: sc.x, n: self.wide as i32, whole: whole as i32 });
         self.mul(s, &self.enter, sc.x, sc.h, 1.0, 1);
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, scale: f32| s.launch(k.turn, (1, 1), 256, &Turn { y, wy, h: sc.h, wx, x: sc.x, scale, parts: PARTS as i32 });
         turn(0, 0, self.layers[0].norm, 1.0);
+        (l.stamp)("draft: enter");
         for (j, b) in self.layers.iter().enumerate() {
             let f = (j + 1 == LAYERS) as usize;
             let (d, lanes) = ([NEAR, FAR][f], [256, 512][f]);
@@ -110,17 +122,23 @@ impl Draft {
             let which = if f == 0 { 0 } else { 1 + kvq::which(l.kv) };
             let a = Attn { y: sc.y, wq: b.q_norm, turns: self.turns + (f * NEAR / 2 * 8) as Ptr, part: sc.part, dots: sc.dots, x: sc.mid, tops: sc.last, pos: pos as i32, t: 1, unit: unit(pos, f == 1) as i32, u0: u0 as i32, parts: parts as i32, ..*from };
             self.mul(s, &b.q, sc.x, sc.y, 1.0, 1);
+            (l.stamp)("draft: q");
             s.launch(k.prep[which], (self.heads as u32, 1), d as u32, &a);
             s.launch(k.look[which], ((self.heads / [2, 8][f] * parts) as u32, 1), lanes, &a);
             s.launch(k.join[which], (self.heads as u32, 1), d as u32, &a);
+            (l.stamp)(["draft: attention near", "draft: attention far"][f]);
             self.mul(s, &b.out, sc.mid, sc.y, 1.0, PARTS);
             turn(sc.y, b.post, b.ffn_norm, 1.0);
+            (l.stamp)("draft: out, turn");
             s.launch(k.ffn, ((MIDDLE / 32) as u32, 1), 256, &self.args(&b.pair, sc.x, sc.mid, MIDDLE, 1.0, 1));
             self.mul(s, &b.down, sc.mid, sc.y, MIDDLE_SCALE, PARTS);
             turn(sc.y, b.ffn_post, self.layers.get(j + 1).map_or(self.norm, |x| x.norm), b.scale);
+            (l.stamp)("draft: ffn");
         }
         self.mul(s, &self.head, sc.x, sc.logits, 1.0, 1);
+        (l.stamp)("draft: head");
         self.mul(s, &self.leave, sc.x, sc.next, 1.0, 1);
+        (l.stamp)("draft: leave");
         let host = unsafe { &*self.host.add(i) };
         host[0].store(u32::MAX, Release);
         let greedy = sp.temp <= 0.0;
@@ -128,21 +146,25 @@ impl Draft {
         s.launch(k.top, ((VOCAB / 4096) as u32, 1), 256, &a);
         s.launch(k.list, ((VOCAB / 4096) as u32, 1), 256, &a);
         s.launch(k.draw, (1, 1), 256, &a);
+        (l.stamp)("draft: draw");
         (l.flush)();
     }
-    /// Guesses up to `most` tokens after `input`, which stands at `pos`. `more(i, sure)` says of each guess whether it may stay, and the row go on.
+    /// Guesses up to `most` tokens after `input`, which stands at `pos`. `likely(i, sure)` says of each guess how likely it and all before it are right.
     /// Returns where the GPU has the token and its guesses, the guesses, and the one that was refused: the next word shows whether it was right.
     /// Without learning from those, a guesser that was wrong for a while would never be asked again.
-    pub fn guess(&self, l: &Lent, input: u32, pos: usize, most: usize, sp: &Sampling, us: &[f32], more: &mut dyn FnMut(usize, f32) -> bool) -> (Ptr, Vec<(u32, f32)>, Option<(u32, f32)>) {
+    pub fn guess(&self, l: &Lent, input: u32, pos: usize, most: usize, sp: &Sampling, us: &[f32], e: Eager, likely: &mut dyn FnMut(usize, f32) -> f32) -> (Ptr, Vec<(u32, f32)>, Option<(u32, f32)>) {
         let most = most.min(MOST).min(us.len());
         l.s.launch(self.k.put, (1, 1), 1, &Put { ids: self.sc.ids, top: self.sc.last, token: input, last: pos as i32 - 1 });
-        let (mut out, mut sent) = (vec![], 0);
+        let (mut out, mut sent, mut on) = (vec![], 0, true);
         for i in 0..most {
-            while sent < most.min(i + 1 + AHEAD) { self.step(l, sent, pos, sp, us[sent]); sent += 1; }
+            while on && sent < most.min(i + 1 + e.ahead) { self.step(l, sent, pos, sp, us[sent]); sent += 1; }
+            if i == sent { break; }
             let host = unsafe { &*self.host.add(i) };
             while host[0].load(Acquire) == u32::MAX { std::hint::spin_loop(); }
             let (token, sure) = (host[0].load(Acquire), f32::from_bits(host[1].load(Acquire)));
-            if !more(i, sure) { return (self.sc.ids, out, Some((token, sure))); }
+            let all = likely(i, sure);
+            on &= all >= e.bar;
+            if !on && (all < e.ready || i + 1 > e.narrow) { return (self.sc.ids, out, Some((token, sure))); }
             out.push((token, sure));
         }
         (self.sc.ids, out, None)

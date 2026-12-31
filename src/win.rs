@@ -23,9 +23,12 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" { fn GlobalMemoryStatusEx(s: *mut Status) -> i32; }
     /// Bytes of RAM that programs can still get without anything being moved to disk.
-    pub fn free_ram() -> Option<usize> {
+    pub fn free_ram() -> Option<usize> { memory().map(|m| m.0) }
+    /// Bytes that Windows can still promise to programs, in RAM and page file together.
+    pub fn free_commit() -> Option<usize> { memory().map(|m| m.1) }
+    fn memory() -> Option<(usize, usize)> {
         let mut s = Status { len: std::mem::size_of::<Status>() as u32, load: 0, total: 0, free: 0, rest: [0; 5] };
-        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { Some(s.free as usize) } else { None }
+        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { Some((s.free as usize, s.rest[1] as usize)) } else { None }
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -61,6 +64,8 @@ mod imp {
     extern "C" { fn time(t: *mut i64) -> i64; fn localtime_r(t: *const i64, to: *mut [i32; 16]) -> *mut u8; }
     /// Year, month and day here.
     pub fn today() -> (u32, u32, u32) { let mut t = [0i32; 16]; unsafe { let now = time(std::ptr::null_mut()); localtime_r(&now, &mut t); } (t[5] as u32 + 1900, t[4] as u32 + 1, t[3] as u32) }
+    /// Linux promises more than it has.
+    pub fn free_commit() -> Option<usize> { None }
     /// Bytes of RAM that programs can still get without anything being moved to disk.
     pub fn free_ram() -> Option<usize> {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -85,7 +90,7 @@ mod imp {
     }
 }
 
-pub use imp::{free_ram, vram_in_use, today, uptime};
+pub use imp::{free_commit, free_ram, vram_in_use, today, uptime};
 
 /// The entry of one card. Windows names adapters like "luid_0x00000000_0x0000d2b1_phys_0". If none fits, the busiest one.
 /// Linux has no adapter LUIDs in sysfs; there the entries are named by PCI address.

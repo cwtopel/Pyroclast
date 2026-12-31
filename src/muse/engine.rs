@@ -91,7 +91,7 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 static STAMPED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put m_lora_a m_lora_b }
+kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn p_mix_tall p_mix_ffn_tall m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put m_lora_a m_lora_b }
 
 /// The kernels for keys and values with fewer bits, in the blocks that see everything.
 struct Less { prep: Kernel, long: Kernel, long_sum: Kernel, prompt: Kernel, prompt_sum: Kernel, flash_s: Kernel, sum: Kernel, prompt_s: Kernel, moves: Kernel }
@@ -426,8 +426,15 @@ impl Engine {
         self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
     }
     /// Tall groups for a prompt's products? On chips with room for as many registers as the one they were measured on (RX 7900 XTX).
-    /// For mixed formats they are 9% slower.
+    /// For mixed formats they are 9% slower there; on RDNA 4 see `mix_prompt`.
     fn tall(&self, n: usize) -> bool { n >= TALL && !hip::gpu().rdna2() && matches!(hip::gpu().chip.as_str(), "gfx1100" | "gfx1101" | "gfx1151" | "gfx1200" | "gfx1201") }
+    /// A prompt's product with matrices of any formats, `rows` in all. RDNA 4 takes groups of 256 rows: on an RX 9060 XT they are 8 to 17% faster, from
+    /// 128 tokens to 1024.
+    fn mix_prompt(&self, small: Kernel, tall: Kernel, rows: usize, n: usize, a: Formats) {
+        let high = hip::gpu().rdna4() && rows % 256 == 0;
+        let (g, first) = hip::tiles_of(n, rows, 128, if high { 256 } else { 128 });
+        self.main.launch(if high { tall } else { small }, g, if high { 256 } else { 128 }, &Formats { parts: 1 + first as i32, ..a });
+    }
     /// y = W x for `n` tokens; `sx`: the sums of x, for formats that need them.
     #[allow(clippy::too_many_arguments)]
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
@@ -445,7 +452,7 @@ impl Engine {
         let a = self.mix_args(m, x, y, stride, n, scale, parts, bend);
         let rows = m.iter().map(|m| m.n).sum();
         assert_eq!(m[0].k / 32 % (8 * parts), 0, "columns would be left out");
-        if prompt { let (g, first) = hip::tiles(n, rows); return self.main.launch(self.k.p_mix, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
+        if prompt { return self.mix_prompt(self.k.p_mix, self.k.p_mix_tall, rows, n, a); }
         self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, mix_rows()), parts as u32), 256, &a);
     }
     #[allow(clippy::too_many_arguments)]
@@ -456,7 +463,7 @@ impl Engine {
     /// silu(gate x) * up x, the middle of the feed-forward.
     fn mix_ffn(&self, pair: &[Mat; 2], x: Ptr, y: Ptr, n: usize, prompt: bool) {
         let a = self.mix_args(pair, x, y, MIDDLE, n, 1.0, 1, false);
-        if prompt { let (g, first) = hip::tiles(n, 2 * MIDDLE); return self.main.launch(self.k.p_mix_ffn, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
+        if prompt { return self.mix_prompt(self.k.p_mix_ffn, self.k.p_mix_ffn_tall, 2 * MIDDLE, n, a); }
         self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, mix_rows()), 1), 256, &a);
     }
     // the four products of a block; those of the feed-forward's middle and `down` go by sc.mid
@@ -1013,13 +1020,13 @@ impl Engine {
             time("down", sum(3), &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_down(i, b, n, false); });
             time("head", bytes(&m.head), &|| self.head_ready(sc.x, n));
             let pos = self.tokens.len().max(1);
-            time("attention", 0, &|| for i in 0..LAYERS {
+            let look = |i: usize| {
                 let b = &m.blocks[i];
                 let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
-                let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
-                s.launch(self.prep(i), ((HEADS + KEYH) as u32, n as u32), 128, &a);
-                self.look(&a, i, n, false, 0);
-            });
+                Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree }
+            };
+            time("keys and queries", 0, &|| for i in 0..LAYERS { s.launch(self.prep(i), ((HEADS + KEYH) as u32, n as u32), 128, &look(i)); });
+            for (name, all) in [("attention, windows", false), ("attention, whole", true)] { time(name, 0, &|| for i in (0..LAYERS).filter(|&i| full(i) == all) { self.look(&look(i), i, n, false, 0); }); }
             time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.m_turn, (n as u32, 1), 256, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: sc.sx, tap: 0, parts: 1 }); } });
             if let Some((draft, kept)) = guessing { all += draft + kept; told.push(format!("draft {draft:.2} ms, what it remembers {kept:.2} ms")); }
             println!("{n:2} tokens, {pos} before: {:.1} ms = {}", all, told.join(", "));
@@ -1208,46 +1215,47 @@ impl Engine {
     fn report_progress(&mut self, under_way: usize) {
         if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() - under_way, true); }
     }
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { self.fit(ids.len()); let (reused, read, _) = self.prepare_part(ids, usize::MAX); (reused, read) }
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { self.fit(ids.len()); let (reused, read, _) = self.prepare_part(ids, usize::MAX)?; Ok((reused, read)) }
     /// The same for about `most` tokens at a time. The last value: whether that was all.
-    fn prepare_part(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) {
+    fn prepare_part(&mut self, ids: &[u32], most: usize) -> Result<(usize, usize, bool), String> {
         let want = (ids.len() - 1).min(self.ctx - WIDEST);
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.back_to(same); }
         let reused = self.tokens.len();
         self.progress_cache = reused;
         self.report_progress(0);
-        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
+        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p)?; } }
         let all = want - reused;
         let now = if all > most.saturating_add(most / 4) { most } else { all };
         self.after = all - now;
         self.prefill(&ids[reused..reused + now], None);
         self.after = 0;
-        if now < all { return (reused, now, false); }
+        if now < all { return Ok((reused, now, false)); }
         self.splits.clear();
         self.mark(false);
-        (reused, all, true)
+        Ok((reused, all, true))
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures.
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         if pictures.iter().any(|(_, p)| Eyes::room(p) > MOST) { return Err("this picture is too large: send a smaller one".into()); }
-        if self.eyes.is_none() { self.eyes = Some((Eyes::load(file.ok_or("there is no picture reader")?)?, Stream::new(), hip::Ferry::new())); }
+        if self.eyes.is_none() { self.eyes = Some((Eyes::load(file.ok_or("there is no picture reader")?, self.opt.eyes_memory)?, Stream::new(), hip::Ferry::new())); }
         Ok(())
     }
     /// The picture is read where the first weights lie, which come back from RAM afterwards. They were the first on the card, so Windows has
     /// not moved them to system RAM, as it does with the context when VRAM is short: there a picture took ten times as long. And no
     /// picture is too large for a short context.
-    fn read_picture(&mut self, p: &Picture) {
-        let (eyes, copy, ferry) = self.eyes.as_ref().expect("open_eyes comes first");
+    fn read_picture(&mut self, p: &Picture) -> Result<(), String> {
+        let (eyes, copy, ferry) = self.eyes.as_mut().expect("open_eyes comes first");
         self.main.sync();
         if self.weights_copy.is_null() {
             self.weights_copy = hip::try_host_alloc(MOST, false).unwrap_or_else(|_| Box::leak(vec![0u8; MOST].into_boxed_slice()).as_mut_ptr());
             self.main.copy_d2h(self.weights_copy, self.m.desk, MOST);
             self.main.sync();
         }
-        eyes.read(p, self.m.desk, self.main, *copy, ferry);
+        eyes.read(p, self.m.desk, self.main, *copy, ferry)?;
         self.main.copy_h2d(self.m.desk, self.weights_copy, MOST);
         self.main.sync();
+        Ok(())
     }
     /// Drops everything after the first `same` tokens, and as much more as it must: to the newest checkpoint before them if the
     /// rings no longer reach back far enough.
@@ -1449,7 +1457,7 @@ impl Engine {
 }
 
 impl crate::run::Engine for Engine {
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { Engine::prepare(self, ids) }
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { Engine::prepare(self, ids) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) { Engine::generate(self, first, max, sp, rules, f) }
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
@@ -1494,7 +1502,7 @@ impl crate::run::Engine for Engine {
     fn settle(&mut self, busy: &[usize]) -> Vec<usize> { self.settle_chats(busy) }
     fn select(&mut self, slot: usize) { Engine::select(self, slot) }
     /// A chunk takes this model most of a second, so the portions are small: one chunk while others write, two otherwise.
-    fn read(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) { let n = self.opt.chunk; self.prepare_part(ids, most.min(if most <= 2 * CHUNK { n } else { 2 * n })) }
+    fn read(&mut self, ids: &[u32], most: usize) -> Result<(usize, usize, bool), String> { let n = self.opt.chunk; self.prepare_part(ids, most.min(if most <= 2 * CHUNK { n } else { 2 * n })) }
     fn begin(&mut self, first: u32, max: usize, sp: &Sampling) { self.begin_answer(first, max, sp) }
     fn write(&mut self, pens: &mut [crate::run::Pen]) { self.write_all(pens) }
     fn finish(&mut self, slot: usize) -> crate::run::Told { self.finish_answer(slot) }

@@ -24,9 +24,9 @@ Layout:
   table takes 19.6 GiB of RAM, so with 32 GB most of their experts live in VRAM alone (`src/store.rs`): they are loaded like any others.
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
 `src/muse/kvq.rs` what the codes of `--kv int8|k6v4|q4_0` stand for in Muse and NemoChonk (`kernels/kvq.h`, `kvless.h`, `musefar.h`, `musespill.h`); `kv-test` checks the kernels against it
-- `src/nemochonk/iq.rs` NemoChonk files with experts in i-quants (GSQ-RCO of ISTA-DASLab, other formats in every layer): the experts on the CPU, with AVX2 on
-  every processor. An expert is its two matrices in the order of `src/muse/mixed.rs`, row after row, in RAM and in VRAM: at most 4% more than in the file, nothing
-  rounded. The large matrices keep the formats of the file too (`Loader::few_mat`); what the file has in 16 bits becomes Q8_0 as ever. The layers' experts differ in
+- `src/nemochonk/iq.rs` NemoChonk files with experts in i-quants (GSQ-RCO of ISTA-DASLab, other formats in every layer): the experts on the CPU, with AVX2, and
+  in IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S with AVX-512 where there are VBMI and GFNI (`iq512.rs`: other last bits). An expert is its two matrices in the order of
+  `src/muse/mixed.rs`, row after row, in RAM and in VRAM: at most 4% more than in the file, nothing rounded. The large matrices keep the formats of the file too (`Loader::few_mat`); what the file has in 16 bits becomes Q8_0 as ever. The layers' experts differ in
   size (`Sizes`), and the three largest layers share the class of the draft head's MXFP4 experts, or that class would have too few places when RAM is short
 - `src/qwen4/iq.rs` Qwen4 files with experts in i-quants (GSQ-RCO: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another in every block; the large
   projections in Q4_K, Q5_K, Q6_K or IQ4_XS, the words bf16, the draft head inside, the word table for the layers 4 bits or bf16). Every expert takes
@@ -70,6 +70,8 @@ Rules of the road:
   (`attn-test --kv`, also with `PYROCLAST_ATTN_OUTLIERS=1`).
 - Qwen4 files take the kernels made for their few formats first and `-DANY` only if none fit (`Model::way`, which plans the whole load without a card). `PYROCLAST_ANY=1` sends every
   Qwen4 file through `-DANY`, and Qwen3.8-Flash-Next's: `same` and `bench` must then give the same quality and speed. `-DMORE` are formats that NemoChonk's kernels do not have: theirs must stay the same, instruction for instruction. In `any.h` a format is chosen once before a loop, never inside it: that cost 5 to 14%.
+- Flash-Next's experts in IQ2_S lie as in the file (`IQ2_T` in `src/qwen4/kq.rs`, `A_IQ2T` in `kernels/any.h`): 24 is no GGUF format, only `any::expert_own` gives it, and only to experts. Whoever reads an expert's bytes directly must
+  ask `any::ranges` where they are: `touch` assumed the usual places once and read beyond the end.
 - NemoChonk has the same pair: `nemochonk.cpp` for MXFP4 experts with Q8_0 matrices, and with `-DANY` (`anyx.h`, `src/nemochonk/any.rs`) for everything else. `PYROCLAST_ANY=1` sends every file there,
   `PYROCLAST_ANY=mix` also turns the MXFP4 experts into other formats without changing a number. Never index an array of registers with a number known only at run time: it goes to scratch memory, six
   times as slow.
@@ -89,12 +91,15 @@ Rules of the road:
   A full-precision reference must cover every format of the file: see `llama-exact.patch` in `2026-12-22-qwen4-3bit`.
   Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
   (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
-- NemoChonk with i-quants was tested on one PC (RX 7900 XTX, Ryzen 7 5800X3D, 64 GB of RAM, Windows) with one file, IQ3_S. `iq-test` compares its kernels with f64.
+- NemoChonk with i-quants was tested on one PC (RX 7900 XTX, Ryzen 7 5800X3D, 64 GB of RAM, Windows) with one file, IQ3_S, and `iq512.rs` on another with a Ryzen 7 7800X3D
+  (`docs/bench-results/2026-12-30-nemochonk-iq-avx512`). `iq-test` compares the card's kernels with f64.
   A kernel gets group memory for every tile it declares, used or not: with one tile for Q8 and one for the other formats, half as many groups ran side by side and
   even Q8 took twice as long. In Rust, a `const fn` in a hot loop may stay a call (`const { }` around it prevents that).
   While writing, the second matrix of such an expert goes to the threads in 24 pieces (`Model::pieces`), not in 6: it takes as long as the first, and few experts are missing at a time. `ram_speed` in
   `iq.rs` times that with experts from RAM; one core with weights from its cache (`speed`) says little about it. What was tried without success: `docs/bench-results/2026-12-29-nemochonk-iq-faster`.
   An i-quant's number in an expert's kind is 32 more than in the file: IQ3_S is also one of the formats of `any.rs`, where it lies in another way.
+- Gemma 4 31B on RDNA 3: whoever writes the inputs of a Q4_K or Q5_K matrix in a pass also writes their sums (`MIX_SUMS` in `kernels/mix.h`; `low` in `src/gemma/dense/engine.rs` says when). Inputs from
+  elsewhere need `d_sums` first, or the scores are wrong without any warning: `check` shows it. `PYROCLAST_STAMPS=1` with `bench` or `tune` prints the GPU's time per step of an answer.
 - With the INT4 files of Muse Glimmer one check of the server test fails ("context grows while writing"): the model repeats the list instead of counting, and full
   precision prefers that too (`docs/bench-results/2026-12-22-muse-int4`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.
@@ -140,7 +145,8 @@ Rules of the road:
   change of the code changes the prompt. Speeds of `bench` depend on the text too; compare ms per pass, not tok/s.
 - `draw` samples all tokens of a pass in one row of launches; `check` ends with `verify_sampler` (8 rows at once against one at a time).
 - `avx512.rs` and `avx2.rs` must give the same results to the last bit (test `both_kinds_of_kernels_agree`): change both together.
-  AVX-512 instructions belong nowhere else, or the program no longer starts on other processors. Speed of both:
+  AVX-512 instructions belong nowhere else, or the program no longer starts on other processors. The exceptions, `deepseek/raw.rs` and `nemochonk/iq512.rs`, add in another order
+  (other last bits) and keep them in functions with `target_feature` that are called only after a check at run time. Speed of both:
   `cargo test --release speed -- --ignored --nocapture`.
 - NemoChonk: an expert's second matrix lies column by column (`pack2` in `experts.rs`), because most of its inputs are exactly zero. RAM and VRAM hold the
   same bytes: a change of layout means `pack2`, `layer2`, `columns` in `nemochonk.cpp` and `MX4C` in `gemm.h` together.

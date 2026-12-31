@@ -40,8 +40,12 @@ const IDLE: usize = 0;
 const READS: usize = 1;
 const WRITES: usize = 2;
 const WAITS: usize = 3;
+/// How words are drawn if a request does not say: --temp and --top-p, or None for what suits the model.
+#[derive(Clone, Copy, Default)]
+pub struct Drawn { pub temp: Option<f64>, pub top_p: Option<f64> }
 /// What the connections know about the engine.
 pub struct Shared {
+    drawn: Drawn,
     ready: OnceLock<(Arc<Tokenizer>, usize)>, // tokenizer and longest context, once the model is loaded
     vram_experts: AtomicUsize,
     all_experts: AtomicUsize,
@@ -79,8 +83,8 @@ pub struct Shared {
     lan: Option<Mutex<Vec<Door>>>, // the doors to the network, which the page opens and closes; None: --bind has decided
 }
 impl Shared {
-    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
+    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -142,8 +146,8 @@ impl Report {
     fn timings(&self) -> String {
         let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 / ms * 1000.0 } else { 0.0 };
         let read = self.prompt - self.cached;
-        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{},\"expert_n\":{},\"expert_n_vram\":{}}}",
-            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted, self.experts, self.there)
+        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{},\"expert_n\":{},\"expert_n_vram\":{},\"thought_n\":{}}}",
+            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted, self.experts, self.there, self.thought)
     }
 }
 
@@ -167,11 +171,11 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool) -> Result<Server, String> {
+    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool, drawn: Drawn) -> Result<Server, String> {
         // By default this PC only: nothing is reachable from the network. --bind and --lan lift that, and there is no password.
         let ip = bind.parse::<std::net::IpAddr>().map_err(|_| format!("--bind {bind}: this is not an IP address"))?;
         if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
-        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback()));
+        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback(), drawn));
         let (tx, jobs) = channel();
         let mut open = vec![]; // all of them, before the first one answers
         for &p in ports { open.push(TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))?); }
@@ -205,7 +209,7 @@ impl Server {
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
             e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t)));
-            let ((cached, _), texts) = std::thread::scope(|s| {
+            let (prepared, texts) = std::thread::scope(|s| {
                 let texts = s.spawn(|| sources.of(&tk, &job.ids));
                 let _over = x.progress.map(|every| {         // the thread ends when this is dropped
                     let (over, end) = sync_channel::<()>(0);
@@ -219,6 +223,7 @@ impl Server {
             });
             e.set_progress(None);
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
+            let (cached, _) = match prepared { Ok(x) => x, Err(x) => { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } };
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             // The engine leaves the last token for generation; close the bar at the full prompt length.
@@ -322,32 +327,46 @@ impl Server {
             for p in reading.iter().filter(|p| go.contains(&p.slot)) { sh.lanes[p.slot].doing.store(READS, SeqCst); }
             // a portion of the newest prompt
             let mut portion = 0.0;
+            let mut failure = None;
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
                 let (t, had) = (Instant::now(), e.tokens().len());
                 e.set_progress(Some(progress_callback(sh.clone(), p.slot, p.job.return_progress.then(|| p.job.to.clone()), p.job.ids.len(), p.cached, p.read_ms, t)));
-                let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
+                let read = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
                 e.set_progress(None);
-                let from = if p.cached.is_none() { cached } else { had };
-                p.cached.get_or_insert(cached);
-                let now = e.tokens().len().min(p.job.ids.len());
-                sh.lanes[p.slot].read.store(now, SeqCst);
-                let read_ms = t.elapsed().as_secs_f64() * 1000.0;
-                p.read_ms += read_ms;
-                portion = read_ms;
-                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
-                if done && !p.job.cancel.load(SeqCst) {
-                    if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
-                    let p = reading.pop().unwrap();
-                    e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
-                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, x.progress), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
-                    talks.last_mut().unwrap().talk.slot = Some(p.slot);
-                    sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
-                    sh.lanes[p.slot].doing.store(WRITES, SeqCst);
-                    sh.reading.store(reading.len(), SeqCst);
-                    // whoever is waiting is read before all others write on: the next prompt may share this one's beginning
-                    if !waiting.is_empty() && talks.len() + reading.len() < e.slots() { pause.store(true, SeqCst); }
+                match read {
+                    Err(x) => failure = Some((x, p.slot)),
+                    Ok((cached, _, done)) => {
+                        let from = if p.cached.is_none() { cached } else { had };
+                        p.cached.get_or_insert(cached);
+                        let now = e.tokens().len().min(p.job.ids.len());
+                        sh.lanes[p.slot].read.store(now, SeqCst);
+                        let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+                        p.read_ms += read_ms;
+                        portion = read_ms;
+                        sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
+                        if done && !p.job.cancel.load(SeqCst) {
+                            if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
+                            let p = reading.pop().unwrap();
+                            e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
+                            talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, x.progress), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
+                            talks.last_mut().unwrap().talk.slot = Some(p.slot);
+                            sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
+                            sh.lanes[p.slot].doing.store(WRITES, SeqCst);
+                            sh.reading.store(reading.len(), SeqCst);
+                            // whoever is waiting is read before all others write on: the next prompt may share this one's beginning
+                            if !waiting.is_empty() && talks.len() + reading.len() < e.slots() { pause.store(true, SeqCst); }
+                        }
+                    }
                 }
+            }
+            if let Some((x, slot)) = failure {
+                println!("{} {x}", clock());
+                let p = reading.pop().unwrap();
+                let _ = e.finish(slot);
+                sh.lanes[slot].doing.store(IDLE, SeqCst);
+                sh.reading.store(reading.len(), SeqCst);
+                let _ = p.job.to.send(Event::Failed(x));
             }
 
             // the answers
@@ -723,8 +742,8 @@ fn metrics(sh: &Shared) -> String {
      ("requests_deferred", "gauge", "Requests that wait for their turn.", waiting.to_string())]
         .iter().map(|(name, kind, what, value)| format!("# HELP llamacpp:{name} {what}\n# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}\n")).collect()
 }
-/// How words are drawn: as the client says, and what it leaves out as `prompt::advised` has it.
-fn sampling(b: &J, family: Family, thinks: bool) -> Result<Sampling, String> {
+/// How words are drawn: as the client says, and what it leaves out as `drawn` or else `prompt::advised` has it.
+fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Sampling, String> {
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
     let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
     let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9)?;
@@ -735,6 +754,7 @@ fn sampling(b: &J, family: Family, thinks: bool) -> Result<Sampling, String> {
     };
     let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
     let (temp, top_p, min_p, top_k) = prompt::advised(family, thinks);
+    let (temp, top_p) = (drawn.temp.unwrap_or(temp), drawn.top_p.unwrap_or(top_p));
     Ok(Sampling {
         temp: number(b, "temperature", temp, 0.0, 10.0)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0)?.max(1e-6) as f32,
         min_p: number(b, "min_p", min_p, 0.0, 1.0)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9)?.max(0.0) as i32,
@@ -747,7 +767,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
     let bad = |e: String| ("invalid_request_error", e);
     if b.get("n").and_then(|n| n.num()).is_some_and(|n| n != 1.0) { return Err(bad("only n = 1 is supported".into())); }
     let form = form(b).map_err(bad)?;
-    let sp = sampling(b, tk.family, prompt::thinks(b, tk)).map_err(bad)?;
+    let sp = sampling(b, tk.family, prompt::thinks(b, tk), sh.drawn).map_err(bad)?;
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
     let look = |url: &str| sh.album.get(Kind::for_model(tk.family), url);
     let p = prompt::build(b, tk, &sh.memory.lock().unwrap(), if sh.sees.load(SeqCst) { Some(&look) } else { None }).map_err(bad)?;
@@ -792,6 +812,8 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         let r = match rules { Some(r) => r, None => Rules::open(tk.clone(), &p.tools, within_thought(&p.ids, &p.begun, tk)).map_err(bad)? };
         Some(r.answer_by(prompt::thoughts_until(max)))
     };
+    // NemoChonk at `max` may begin to think in the middle of a call that it has to make, and the call would be lost
+    let rules = if tk.family == Family::Tekken && p.start != prompt::Start::Text { Some(match rules { Some(r) => r, None => Rules::open(tk.clone(), &p.tools, false).map_err(bad)? }.no_thoughts()) } else { rules };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }
     Ok((p, sp, stops.into_iter().filter(|s| !s.is_empty()).collect(), max, rules))
@@ -985,7 +1007,13 @@ mod tests {
     #[test]
     fn words_are_drawn_as_recommended() {
         use super::{sampling, Family, J};
-        let ask = |b: &str, f, thinks| { let s = sampling(&J::parse(b).unwrap(), f, thinks).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
+        let with = |b: &str, f, thinks, drawn| { let s = sampling(&J::parse(b).unwrap(), f, thinks, drawn).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
+        let ask = |b: &str, f, thinks| with(b, f, thinks, Default::default());
+        // --temp and --top-p take the place of a model's own values, not of what a request says
+        let mine = super::Drawn { temp: Some(1.0), top_p: Some(1.0) };
+        let (own, given) = (with("{}", Family::Tekken, true, mine), with(r#"{"temperature":0.25,"top_p":0.5}"#, Family::Tekken, true, mine));
+        assert_eq!((own.0, own.1, given.0, given.1), (1.0, 1.0, 0.25, 0.5));
+        assert_eq!((own.2, own.3), { let a = ask("{}", Family::Tekken, true); (a.2, a.3) });
         for (f, thinks, want) in [(Family::Tekken, true, (0.7, 0.95, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0)), (Family::Gemma, true, (1.0, 0.95, 0.0, 64))] {
             assert_eq!(ask("{}", f, thinks), want);
             assert_eq!(ask(r#"{"temperature": null, "top_p": null}"#, f, thinks), want);
@@ -1056,7 +1084,7 @@ mod tests {
     #[test]
     fn progress_callback_keeps_the_original_cache() {
         let (tx, rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false, Default::default()));
         assert_eq!(sh.prompt(), "null");
         sh.takes(2, 100);
         let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, None, 5000.0, Instant::now());
@@ -1079,7 +1107,7 @@ mod tests {
     #[test]
     fn progress_callback_accumulates_processing_time() {
         let (tx, rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false, Default::default()));
         // `before` represents earlier multi-slot portions; queue time is not an input.
         let mut first_portion = progress_callback(sh.clone(), 0, Some(tx.clone()), 100, None, 5000.0, Instant::now());
         first_portion(40, 40, true);
@@ -1123,7 +1151,7 @@ mod tests {
         let ip = std::net::Ipv4Addr::new(127, 0, 0, 2); // this PC as well, so that no firewall asks
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (tx, _rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], false));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], false, Default::default()));
         let there = || std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_millis(500)).is_ok();
         for _ in 0..2 {
             super::switch_doors(&sh, &tx, true, || vec![ip]).unwrap();
@@ -1133,7 +1161,7 @@ mod tests {
             assert!(!there() && !sh.open.load(SeqCst));
         }
         assert!(super::switch_doors(&sh, &tx, true, Vec::new).is_err() && !sh.open.load(SeqCst));
-        let bound = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], true)); // --bind 0.0.0.0
+        let bound = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], true, Default::default())); // --bind 0.0.0.0
         assert!(super::switch_lan(&bound, &tx, false).is_err() && bound.open.load(SeqCst));
 
     }
@@ -1144,7 +1172,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let (tx, _rx) = channel();
-        super::listen(l, Arc::new(Shared::new("x".into(), 0, vec![], None, vec![at.port()], false)), tx, None).unwrap();
+        super::listen(l, Arc::new(Shared::new("x".into(), 0, vec![], None, vec![at.port()], false, Default::default())), tx, None).unwrap();
         let mut s = std::net::TcpStream::connect(at).unwrap();
         s.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
         let mut all = String::new();

@@ -4,7 +4,7 @@
 use crate::gguf::{self, Aligned, Gguf};
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use crate::mem;
-use crate::picture::{each_chunk, Kind, Picture, Reader, GEMMA_FOLD as FOLD, GEMMA_PATCH as PATCH};
+use crate::picture::{each_chunk, EyesMemory, GEMMA_FOLD as FOLD, GEMMA_PATCH as PATCH, Kind, Picture, Reader};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -66,7 +66,7 @@ impl Eyes {
 }
 
 impl Reader for Eyes {
-    fn load(file: &Path) -> Result<Eyes, String> {
+    fn load(file: &Path, _: EyesMemory) -> Result<Eyes, String> {
         let g = Gguf::open(file)?;
         let int = |k: &str| g.int(&format!("clip.vision.{k}")).unwrap_or(-1) as usize;
         let wide = int("projection_dim");
@@ -122,8 +122,8 @@ impl Reader for Eyes {
 
     fn room(p: &Picture) -> usize { Self::lay(0, p.fine.0 * p.fine.1).1 as usize }
 
-    fn read(&self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) {
-        if pic.seen().is_some() { return; }
+    fn read(&mut self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) -> Result<(), String> {
+        if pic.seen().is_some() { return Ok(()); }
         let px = pic.take_patches();
         let (gw, gh) = pic.fine;
         let n = gw * gh;
@@ -211,5 +211,6 @@ impl Reader for Eyes {
         main.sync();
         for e in ready.into_iter().chain(done) { e.free(); }
         pic.set_seen(out);
+        Ok(())
     }
 }

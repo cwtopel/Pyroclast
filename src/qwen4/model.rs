@@ -548,9 +548,9 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 let ty = any::types(kind)[*which];
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, i) = (e0 + i * 256 / n, i * 256 % n);
-                    let block = if any::own(t.ty) == ty { kq::read(t.ty, x) } else { kq::round(ty, numbers(t, x)[..].try_into().unwrap()) };
                     let at = any::seats(*which, i);
-                    unsafe { kq::store(ty, &block, any::parts_of(store.load_to(b * EXPERTS + e), kind, *which), i / 256, |j| at[j]) };
+                    let to = any::parts_of(store.load_to(b * EXPERTS + e), kind, *which);
+                    unsafe { if any::expert_own(t.ty) == ty { kq::put(t.ty, ty, x, to, i / 256, |j| at[j]) } else { kq::store(ty, &kq::round(ty, numbers(t, x)[..].try_into().unwrap()), to, i / 256, |j| at[j]) } };
                 }
                 for e in *e0..*e1 { store.loaded(b * EXPERTS + e, any::used(kind), stage, s); }
                 return Ok(());
@@ -904,7 +904,7 @@ impl Loader<'_> {
         let (g, u, d) = (ty("gate")?, ty("up")?, ty("down")?);
         let round = |k: Option<usize>| k.or_else(|| if b == BLOCKS { nearest(self.sort, [g, u, d]) } else { None }).map(|k| k as u16);
         if self.sort == Sort::Any {
-            let own = |t: u32| if b == BLOCKS && !any::takes(t) && known(t) { any::ROUGH } else { any::own(t) };
+            let own = |t: u32| if b == BLOCKS && !any::takes(t) && known(t) { any::ROUGH } else { any::expert_own(t) };
             return any::kind([own(g), own(u), own(d)]).map(|k| k as u16).ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}: only {:?}, {}, {}, {}, {} and {} are supported", any::ALL, gguf::Q2_0, gguf::IQ1_S, gguf::IQ1_M, gguf::IQ2_XXS, gguf::IQ2_XS));
         }
         if NEXT {

@@ -5,7 +5,7 @@
 // weights, upper bits. The kernels look up the formats when they run (kernels/any.h). Nothing is rounded.
 // Gemma's may have 16 bits per number too (BF16): then the blocks of 32 lie in the same order, as they are.
 use super::experts::{glu, place_in, H, M, PIECES};
-use super::kq::{self, ext_of, gemm, rows32, sums, Matrix};
+use super::kq::{self, ext_of, gemm, rows32, sums, Matrix, IQ2_T};
 use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 
 /// The formats that NemoChonk's kernels of this kind know too (src/nemochonk/any.rs).
@@ -25,12 +25,14 @@ pub const fn held(ty: u32) -> u32 { if ty == Q2_0 { Q4_0 } else { ty } }
 pub fn fits(ty: u32) -> bool { LIST.contains(&held(ty)) }
 /// The same for ALL.
 pub const fn own(ty: u32) -> u32 { match ty { IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS => IQ2_S, _ => held(ty) } }
+/// What an expert's matrix is held in: Flash-Next's in IQ2_S as they are in the file, or they would take 1.8 times the RAM, VRAM and PCIe.
+pub const fn expert_own(ty: u32) -> u32 { if super::sizes::NEXT && ty == IQ2_S { IQ2_T } else { own(ty) } }
 pub fn takes(ty: u32) -> bool { ALL.contains(&own(ty)) }
 /// Bytes of a matrix of n weights. Shared experts may have 16 bits per number too: then it lies as in the file.
 pub const fn size(ty: u32, n: usize) -> usize { if matches!(ty, F16 | BF16) { n * 2 } else { kq::size(ty, n) } }
 
 /// The number of an expert whose gate, up and down have these formats: their numbers in GGUF files, 5 bits each.
-pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t)) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
+pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t) || super::sizes::NEXT && *t == IQ2_T) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
 /// Its formats: gate, up, down.
 pub const fn types(kind: usize) -> [u32; 3] { [kind as u32 & 31, kind as u32 >> 5 & 31, kind as u32 >> 10] }
 /// Where one of its matrices begins: 0 gate, 1 up, 2 down.
@@ -46,6 +48,25 @@ pub fn parts_of(e: *mut u8, kind: usize, which: usize) -> [*mut u8; 4] { kq::par
     let (k, rows) = if which < 2 { (H, M) } else { (M, H) };
     let (r, c, kb) = (i / k, i % k / 32, k / 32);
     std::array::from_fn(|j| if c + j < kb { place_in(rows, r, c + j, kb) } else { place_in(rows, r + 1, c + j - kb, kb) })
+}
+
+/// Which bytes of an expert `rows` rows from row `from` on need, both multiples of 32: `f` gets where each piece begins and its size.
+pub fn ranges(kind: usize, which: usize, from: usize, rows: usize, f: impl Fn(usize, usize)) {
+    let (ty, base) = (types(kind)[which], at(kind, which));
+    let (kb, all) = if which < 2 { (H / 32, M) } else { (M / 32, H) };
+    let (bits, first) = (kq::upper(ty, N) * 32 / N, kq::first_of(ty));
+    // where the two bytes per block and the f16 of every 256 weights are, and how many bytes of these
+    let (second, third, each) = if ty == IQ2_T { (kq::tight2_at(N), kq::tight3_at(N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
+    for q in (from..from + rows).step_by(32) {
+        for c in (0..kb).step_by(2) {
+            let at = place_in(all, q, c, kb);
+            f(base + at * first, 64 * first);
+            f(base + second + at * 2, 64 * 2);
+            if kq::adds(ty) { f(base + third + at * 2, 64 * 2); }
+            if bits > 0 { f(base + ext_of(ty, N) + at * bits, 64 * bits); }
+        }
+        if !short(ty) { f(base + third + q * (kb / 8) * each, 32 * (kb / 8) * each); }
+    }
 }
 
 unsafe fn matrix<const TY: u32>(p: *const u8) -> Matrix<TY> { Matrix { m: p, n: N, ext: p.add(ext_of(TY, N)) as _ } }
@@ -71,7 +92,7 @@ macro_rules! with { ($f:ident, $ty:expr, $kb:expr, $p:expr, $($a:expr),*) => { m
     Q8_0 => $f::<Q8_0, { $kb }>(matrix($p), $($a),*), Q4_0 => $f::<Q4_0, { $kb }>(matrix($p), $($a),*), IQ4_XS => $f::<IQ4_XS, { $kb }>(matrix($p), $($a),*),
     IQ3_S => $f::<IQ3_S, { $kb }>(matrix($p), $($a),*), Q3_K => $f::<Q3_K, { $kb }>(matrix($p), $($a),*), Q2_K => $f::<Q2_K, { $kb }>(matrix($p), $($a),*),
     Q4_1 => $f::<Q4_1, { $kb }>(matrix($p), $($a),*), Q5_1 => $f::<Q5_1, { $kb }>(matrix($p), $($a),*), IQ4_NL => $f::<IQ4_NL, { $kb }>(matrix($p), $($a),*),
-    IQ3_XXS => $f::<IQ3_XXS, { $kb }>(matrix($p), $($a),*), IQ2_S => $f::<IQ2_S, { $kb }>(matrix($p), $($a),*),
+    IQ3_XXS => $f::<IQ3_XXS, { $kb }>(matrix($p), $($a),*), IQ2_S => $f::<IQ2_S, { $kb }>(matrix($p), $($a),*), IQ2_T => $f::<IQ2_T, { $kb }>(matrix($p), $($a),*),
     _ => $f::<Q5_0, { $kb }>(matrix($p), $($a),*),
 } } }
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
@@ -106,7 +127,8 @@ pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f3
 pub fn some() -> Vec<usize> {
     let (n, last) = (ALL.len(), ALL.into_iter().filter(|&t| WHOLE || short(t)).collect::<Vec<_>>());
     let pairs = [(Q6_K, Q8_0), (Q4_K, Q6_K), (Q5_K, Q8_0), (Q4_K, Q5_K), (IQ4_XS, Q5_K)];
-    (0..n).map(|i| [ALL[i], ALL[(i + 3) % n], last[(i + 7) % last.len()]]).chain(ALL.map(|t| [t, t, if WHOLE { Q6_K } else { Q5_1 }])).chain(pairs.map(|(g, u)| [g, u, Q8_0])).map(|t| kind(t).unwrap()).collect()
+    (0..n).map(|i| [ALL[i], ALL[(i + 3) % n], last[(i + 7) % last.len()]]).chain(ALL.map(|t| [t, t, if WHOLE { Q6_K } else { Q5_1 }])).chain(pairs.map(|(g, u)| [g, u, Q8_0]))
+        .chain([[IQ2_T, IQ2_T, IQ4_NL], [IQ2_T, Q4_K, Q8_0], [Q6_K, IQ2_T, IQ4_NL]].into_iter().filter(|_| super::sizes::NEXT)).map(|t| kind(t).unwrap()).collect()
 }
 
 #[cfg(test)]
@@ -118,6 +140,20 @@ mod tests {
             assert!(types(k) == [a, b, c] && k < 1 << 16 && k >= kq::KINDS.len());
         } } }
         assert_eq!(kind([Q4_K, Q4_K, crate::gguf::IQ2_XS]), None);
+    }
+    /// Never a byte outside of the matrix, and all of its bytes but those that a format leaves empty.
+    #[test] fn ranges_stay_inside() {
+        for kind in some() { for which in 0..3 {
+            let (ty, from) = (types(kind)[which], at(kind, which));
+            let seen = std::cell::RefCell::new(vec![false; used(kind)]);
+            let rows = if which < 2 { M } else { H };
+            for r in (0..rows).step_by(32) { ranges(kind, which, r, 32, |a, n| {
+                assert!(a >= from && a + n <= from + size(ty, N), "kind {:?}, matrix {which}, row {r}: {a} + {n}", types(kind));
+                seen.borrow_mut()[a..a + n].fill(true);
+            }); }
+            let missing = seen.borrow()[from..from + size(ty, N)].iter().filter(|x| !**x).count();
+            assert_eq!(missing, if short(ty) && !kq::adds(ty) { N / 64 } else { 0 }, "kind {:?}, matrix {which}", types(kind));
+        } }
     }
     #[test] fn seats_of_a_block() {
         for which in 0..3 { for i in (0..N).step_by(256) { assert_eq!(seats(which, i), std::array::from_fn(|j| seat(which, i + j * 32)), "{which}, {i}"); } }
@@ -158,7 +194,7 @@ mod tests {
         const MANY: usize = 96; // more than the caches hold
         let pool = crate::cpu::Pool::new(std::thread::available_parallelism().unwrap().get() / 2);
         let x: Vec<Vec<f32>> = (0..32).map(|t| (0..H).map(|i| ((i * 7919 + t * 104729) % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
-        for t in [[Q8_0; 3], [Q4_K, Q4_K, Q5_1], [Q4_K, Q4_K, Q8_0], [Q4_K; 3], [Q6_K, Q6_K, Q8_0], [BF16; 3]] {
+        for t in [[IQ2_T, IQ2_T, IQ4_NL], [IQ2_S, IQ2_S, IQ4_NL], [Q8_0; 3], [Q4_K, Q4_K, Q5_1], [Q4_K, Q4_K, Q8_0], [Q4_K; 3], [Q6_K, Q6_K, Q8_0], [BF16; 3]] {
             let Some(kind) = kind(t) else { continue };
             let size = used(kind).next_multiple_of(4096);
             let all = vec![1u8; size * MANY + 64];
@@ -190,7 +226,7 @@ mod tests {
                     let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| next() as u8).collect();
                     for at in kq::halves_at(ty) { b[at..at + 2].copy_from_slice(&crate::gguf::f32_to_f16(1e-4 + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
                     w.extend(kq::tests::plain(ty, &b));
-                    unsafe { kq::store(ty, &kq::read(ty, &b), parts_of(e.as_mut_ptr(), kind, which), i, |c| seat(which, i * 256 + c * 32)) };
+                    unsafe { kq::put(ty, ty, &b, parts_of(e.as_mut_ptr(), kind, which), i, |c| seat(which, i * 256 + c * 32)) };
                 }
                 want.push(w);
             }

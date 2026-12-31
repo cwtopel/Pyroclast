@@ -2288,6 +2288,10 @@ template <int KV> DEV f16* key_f16(const AttnArgs& a, Kvs<KV>, u32 p) { return k
 template <int KV> DEV f16* values_f16(const AttnArgs& a, Kvs<KV>, u32 p) { return kv_v4(a.kv, a.layer, p); }
 template <int KV> DEV u8* key_few(const AttnArgs& a, Kvs<KV>, u32 p) { return kq_k<KV>(a.kv, a.layer, p); }
 template <int KV> DEV u8* values_few(const AttnArgs& a, Kvs<KV>, u32 p) { return kq_v4<KV>(a.kv, a.layer, p); }
+// The larger of two numbers by comparison. Loops of __builtin_fmaxf that were unrolled gave too small maxima with some builds of AMD's clang 24
+// (ROCm 10.2.0a20261022 and 10.4.0a20261229, #192), and with them NaN in the long attention.
+DEV f32 larger(f32 a, f32 b) { return a > b ? a : b; }
+DEV f32 largest8(const f32 (&s)[8]) { return larger(larger(larger(s[0], s[1]), larger(s[2], s[3])), larger(larger(s[4], s[5]), larger(s[6], s[7]))); }
 // W waves; a wave with more than one of the FA_W quarters of the elements keeps their shares apart, so that W changes no bit.
 template <bool LIST, int KV, int W, class Args> DEV void flash(const Args& a) {
     constexpr int QS = AD / FA_W / 16, NQ = FA_W / W, NS = QS * NQ;    // steps of a quarter, quarters and steps of a wave
@@ -2307,7 +2311,7 @@ template <bool LIST, int KV, int W, class Args> DEV void flash(const Args& a) {
 #pragma unroll
         for (int s = p * QS; s < (p + 1) * QS; ++s)
 #pragma unroll
-            for (int j = 0; j < FA_OP; ++j) big = __builtin_fmaxf(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
+            for (int j = 0; j < FA_OP; ++j) big = larger(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
 #if RDNA4
         big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));                 // the other half of the columns
 #endif
@@ -2404,10 +2408,9 @@ template <bool LIST, int KV, int W, class Args> DEV void flash(const Args& a) {
         if (tail)
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) s[i] = -3.4e38f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) mx = __builtin_fmaxf(mx, s[i]);
-        mx = __builtin_fmaxf(mx, as_f32(swap16(as_u32(mx))));                // the other 8 keys
-        const f32 mn = __builtin_fmaxf(m, mx);
+        mx = largest8(s);
+        mx = larger(mx, as_f32(swap16(as_u32(mx))));                         // the other 8 keys
+        const f32 mn = larger(m, mx);
                 const f32 alpha = exp_below(m - mn);
         f32 ps = 0;
         f16 pv[8];
@@ -2992,7 +2995,7 @@ template <bool LIST> DEV void flash8(const AttnArgs& a) {
 #pragma unroll
     for (int s = 0; s < FA_S; ++s)
 #pragma unroll
-        for (int j = 0; j < FA_OP; ++j) big = __builtin_fmaxf(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
+        for (int j = 0; j < FA_OP; ++j) big = larger(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
 #if RDNA4
     big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));                 // the other half of the columns
 #endif
@@ -3081,9 +3084,8 @@ template <bool LIST> DEV void flash8(const AttnArgs& a) {
             s[i] = h + as_f32(xmask<8>(as_u32(h)));                // f16 part + rest (rows r and r ^ 8), still times the head's scale
         }
         const bool tail = i0 + 16 > nk;                            // the same in all lanes: only a part's last step
-#pragma unroll
-        for (int i = 0; i < 8; ++i) mx = __builtin_fmaxf(mx, s[i]);
-        mx = __builtin_fmaxf(mx, as_f32(swap16(as_u32(mx)))) * down;         // the other 8 keys; the head's scale undone
+        mx = largest8(s);
+        mx = larger(mx, as_f32(swap16(as_u32(mx)))) * down;                  // the other 8 keys; the head's scale undone
         const f32 mn = __builtin_fmaxf(m, mx);
         const f32 alpha = two_to(m - mn);
         // the scales of the values of this lane's eight keys; keys past the end (also those past the token in its open group)
@@ -3105,9 +3107,8 @@ template <bool LIST> DEV void flash8(const AttnArgs& a) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) vs[i] = 0.0f;
         }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) vm = __builtin_fmaxf(vm, vs[i]);
-        vm = __builtin_fmaxf(vm, as_f32(swap16(as_u32(vm))));                // all 16 keys: the same in every lane
+        vm = largest8(vs);
+        vm = larger(vm, as_f32(swap16(as_u32(vm))));                         // all 16 keys: the same in every lane
         int e2 = ev;
         if (vm > top) { top = vm; e2 = 140 - (int)(as_u32(vm) >> 23); }      // top * 2^e2 in [2^13, 2^14)
         const f32 pw = two_pow(e2);
@@ -3821,7 +3822,7 @@ template <bool LIST> DEV void flash8_s(const AttnArgsS& a) {
 #pragma unroll
     for (int s = 0; s < FA_S; ++s)
 #pragma unroll
-        for (int j = 0; j < FA_OP; ++j) big = __builtin_fmaxf(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
+        for (int j = 0; j < FA_OP; ++j) big = larger(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
 #if RDNA4
     big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));
 #endif
@@ -3898,9 +3899,8 @@ template <bool LIST> DEV void flash8_s(const AttnArgsS& a) {
             s[i] = h + as_f32(xmask<8>(as_u32(h)));
         }
         const bool tail = i0 + 16 > nk;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) mx = __builtin_fmaxf(mx, s[i]);
-        mx = __builtin_fmaxf(mx, as_f32(swap16(as_u32(mx)))) * down;
+        mx = largest8(s);
+        mx = larger(mx, as_f32(swap16(as_u32(mx)))) * down;
         const f32 mn = __builtin_fmaxf(m, mx);
         const f32 alpha = two_to(m - mn);
         f32 vs[8], vm = 0;
@@ -3920,9 +3920,8 @@ template <bool LIST> DEV void flash8_s(const AttnArgsS& a) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) vs[i] = 0.0f;
         }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) vm = __builtin_fmaxf(vm, vs[i]);
-        vm = __builtin_fmaxf(vm, as_f32(swap16(as_u32(vm))));
+        vm = largest8(vs);
+        vm = larger(vm, as_f32(swap16(as_u32(vm))));
         int e2 = ev;
         if (vm > top) { top = vm; e2 = 140 - (int)(as_u32(vm) >> 23); }
         const f32 pw = two_pow(e2);

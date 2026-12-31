@@ -394,7 +394,12 @@ template <class K, int LESS = 0, bool PROMPT = false, class Where = Here> DEV vo
         }
 }
 // The parts weighed by their maxima, divided by the sum: the input of the output matrix. One group per head and token.
-template <class K, class Out = f16, int KV = 0, class Where = Here> DEV void join(const AttnArgs& a, const Where where = {}) {
+#ifdef MIX_SUMS                                            // `sums`: where those of the result go, of 32 numbers each (mix.h), or 0
+#define AND_SUMS , f32* sums = nullptr
+#else
+#define AND_SUMS
+#endif
+template <class K, class Out = f16, int KV = 0, class Where = Here> DEV void join(const AttnArgs& a, const Where where = {} AND_SUMS) {
     const int h = where.x(), t = where.y(), d = tid();
     const i64 at = (i64)t * a.parts * HEADS + h;
     f32 mx = -3.4e38f, sum = 0, o = 0;
@@ -409,6 +414,12 @@ template <class K, class Out = f16, int KV = 0, class Where = Here> DEV void joi
     o = o * (1.0f / 16384.0f) / sum;
     if constexpr (KV) { LDS f32 lds[512]; o = turn512(o, lds) * (1.0f / 512.0f); }
     ((Out*)a.x)[((i64)t * HEADS + h) * K::D + d] = (Out)o;
+#ifdef MIX_SUMS
+    if (sums) {
+        const f32 s = lane_sum<32>((f32)(Out)o);
+        if ((d & 31) == 0) sums[(h * K::D + d) / 32 * 16 + t] = s;
+    }
+#endif
 }
 KERNEL WG(256) void a_prep_near(AttnArgs a) { prepare<Kind<false>>(a); }
 KERNEL WG(512) void a_prep_far(AttnArgs a) { prepare<Kind<true>>(a); }
@@ -437,6 +448,12 @@ KERNEL WG(512) void a_join_far_f(AttnArgs a) { join<Kind<true>, f32>(a); }
 LESS_KERNELS(i8, KV_I8)
 LESS_KERNELS(k6, KV_K6V4)
 LESS_KERNELS(q4, KV_Q4)
+#ifdef MIX_SUMS
+struct JoinArgs { AttnArgs a; f32* sums; };
+KERNEL WG(256) void a_join_near_s(JoinArgs a) { join<Kind<false>>(a.a, Here{}, a.sums); }
+KERNEL WG(512) void a_join_far_s(JoinArgs a) { join<Kind<true>>(a.a, Here{}, a.sums); }
+KERNEL WG(512) void a_join_far_back_s(JoinArgs a) { join<Kind<true>, f16, 1>(a.a, Here{}, a.sums); }
+#endif
 KERNEL WG(512) void a_join_far_back(AttnArgs a) { join<Kind<true>, f16, 1>(a); }                // turns the result back
 #ifdef MOE
 KERNEL WG(512) void a_join_far_back_f(AttnArgs a) { join<Kind<true>, f32, 1>(a); }
@@ -475,6 +492,13 @@ KERNEL WG(NEAR_WAVES * 32) void c_near(SpansArgs a) { attend_spans<Kind<false>>(
 KERNEL WG(256) void c_join_near(SpansArgs a) { join_spans<Kind<false>, Joined>(a); }
 KERNEL WG(512) void c_join_far(SpansArgs a) { join_spans<Kind<true>, Joined>(a); }
 KERNEL WG(512) void c_join_far_back(SpansArgs a) { join_spans<Kind<true>, Joined, 1>(a); }
+#ifdef MIX_SUMS
+struct JoinSpansArgs { SpansArgs a; f32* sums; };
+template <class K, class Out, int KV = 0> DEV void join_spans(const SpansArgs& c, f32* sums) { const int i = span_of_row(c, gidy()); join<K, Out, KV>(of_span<K, Out>(c, i), There{gid(), gidy() - (u32)c.s[i].row}, sums + c.s[i].row); }
+KERNEL WG(256) void c_join_near_s(JoinSpansArgs a) { join_spans<Kind<false>, Joined>(a.a, a.sums); }
+KERNEL WG(512) void c_join_far_s(JoinSpansArgs a) { join_spans<Kind<true>, Joined>(a.a, a.sums); }
+KERNEL WG(512) void c_join_far_back_s(JoinSpansArgs a) { join_spans<Kind<true>, Joined, 1>(a.a, a.sums); }
+#endif
 #define SPANS_FAR(NAME, KV)                                                                      \
     KERNEL WG(512) void c_prep_far##NAME(SpansArgs a) { prepare_spans<Kind<true>, KV>(a); }      \
     KERNEL WG(FAR_WAVES * 32) void c_far##NAME(SpansArgs a) { attend_spans<Kind<true>, KV>(a); }

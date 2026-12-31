@@ -31,11 +31,11 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
     let groups = |n: usize| (n / super::engine::mix_rows()) as u32;
     // three matrices one under the other, as queries, gates and keys with values; `parts`, as `down`; both halves of the feed-forward
     for (at, &ty) in mixed::ALL.iter().enumerate() {
-        let (ty2, ty3) = (mixed::ALL[(at + 4) % 15], mixed::ALL[(at + 9) % 15]);
+        let (ty2, ty3) = (mixed::ALL[(at + 4) % mixed::ALL.len()], mixed::ALL[(at + 9) % mixed::ALL.len()]);
         let (mut worst, mut narrow) = ([0f64; 6], 0);
         for (k, prompt, ffn) in [(H, false, false), (ATT, false, false), (MIDDLE, false, false), (H, true, false), (H, false, true), (H, true, true)] {
             let (t, parts) = (if prompt { 200 } else { 13 }, if k == MIDDLE { 3 } else { 1 });
-            let rows: Vec<(u32, usize)> = if ffn { vec![(ty, 128), (ty2, 128)] } else { vec![(ty, 256), (ty2, 128), (ty3, 128)] };
+            let rows: Vec<(u32, usize)> = if ffn { vec![(ty, 128), (ty2, 128)] } else if prompt { vec![(ty, 256), (ty2, 256)] } else { vec![(ty, 256), (ty2, 128), (ty3, 128)] };
             let made: Vec<_> = rows.iter().map(|&(ty, n)| matrix(ty, n, k, &mut next)).collect();
             let gpu: Vec<Ptr> = made.iter().map(|x| up(&x.0)).collect();
             let x: Vec<u16> = (0..t * k).map(|_| f32_to_f16((next() % 20001) as f32 / 10000.0 - 1.0)).collect();
@@ -51,6 +51,15 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
             let mut raw = vec![0u8; size];
             s.copy_d2h(raw.as_mut_ptr(), gy, size);
             s.sync();
+            if prompt && hip::gpu().rdna4() { // and so do the kernels with 256 rows a group
+                s.zero(gy, size);
+                let (g, first) = hip::tiles_of(t, if ffn { 2 * n } else { n }, 128, 256);
+                s.launch(m.get(&format!("{name}_tall")), g, 256, &Args { parts: 1 + first as i32, ..a });
+                let mut other = vec![0u8; size];
+                s.copy_d2h(other.as_mut_ptr(), gy, size);
+                s.sync();
+                if raw != other || raw.iter().all(|&x| x == 0) { narrow += 1; println!("  {name}_tall gives other numbers"); }
+            }
             if !prompt { // the kernels for up to 8 tokens have to give the same bits
                 let both: Vec<Vec<u8>> = [name.to_string(), name.replace("mix", "mix8")].iter().map(|name| {
                     s.zero(gy, size);
@@ -183,13 +192,16 @@ pub fn speed(file: Option<&str>) -> Result<(), String> {
     let few = std::env::var("MIX_NARROW").is_ok(); // the kernels for up to 8 tokens
     let join: usize = std::env::var("MIX_JOIN").map_or(1, |v| v.parse().unwrap()); // matrices worked on in one go
     let shape: Vec<u32> = std::env::var("MIX_SHAPE").map_or(vec![super::engine::mix_rows() as u32, 256], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
+    let tall = hip::gpu().rdna4(); // as the engine: groups of 256 rows for prompts
     const COPIES: usize = 12; // more than the card's caches hold
     let mut seed = 2463534242u32;
     let bytes: Vec<u32> = (0..COPIES * MIDDLE * H / 4 + 4096).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed }).collect();
     let w = hip::malloc(bytes.len() * 4);
     s.copy_h2d(w, bytes.as_ptr() as _, bytes.len() * 4);
     let (x, y) = (hip::malloc(1024 * MIDDLE * 2), hip::malloc(1024 * MIDDLE * 4));
-    s.zero(x, 1024 * MIDDLE * 2);
+    // numbers between -1 and 1: with zeros the products take less power, and the card runs faster than with a model
+    let input: Vec<u16> = (0..1024 * MIDDLE).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; f32_to_f16((seed % 20001) as f32 / 10000.0 - 1.0) }).collect();
+    s.copy_h2d(x, input.as_ptr() as _, input.len() * 2);
     s.sync();
     let whole = (26.5e9, 1e3); // the model's weights, ms
     let (only, writing) = (std::env::var("MIX_ONLY").ok(), std::env::var("MIX_WRITE").is_ok());
@@ -228,7 +240,7 @@ pub fn speed(file: Option<&str>) -> Result<(), String> {
             let go = || for i in 0..pieces / if ffn { 2 } else { 1 } {
                 let i = if ffn { i * 2 } else { i };
                 let a = Args { m: [mat(i), mat(i + 1), mat(i)], x, y, t: t as i32, k: k as i32, stride: n as i32, limit: n as i32, scale: 1.0, parts: if down && !prompt { 3 } else { 1 }, bend: 0, pad: 0 };
-                if prompt { let (g, first) = hip::tiles(t, if ffn { 2 * n } else { n }); s.launch(m.get(name), g, 128, &Args { parts: 1 + first as i32, ..a }); } else { s.launch(m.get(name), (n as u32 / shape[0], a.parts as u32), shape[1], &a); }
+                if prompt { let (g, first) = hip::tiles_of(t, if ffn { 2 * n } else { n }, 128, if tall { 256 } else { 128 }); s.launch(m.get(name), g, if tall { 256 } else { 128 }, &Args { parts: 1 + first as i32, ..a }); } else { s.launch(m.get(name), (n as u32 / shape[0], a.parts as u32), shape[1], &a); }
             };
             go();
             s.sync();
@@ -239,7 +251,7 @@ pub fn speed(file: Option<&str>) -> Result<(), String> {
             let weights = (pieces / if ffn { 2 } else { 1 } * if ffn { 2 } else { 1 } * n * k) as f64;
             (sec / weights * whole.0 * whole.1, (weights / (n * k) as f64) * size as f64 / sec / 1e9)
         };
-        let (a, b, c, d) = (per(if few { "d_mix8_ffn" } else { "d_mix_ffn" }, false, false, true), per(if few { "d_mix8" } else { "d_mix" }, false, true, false), if writing { (0.0, 0.0) } else { per("p_mix_ffn", true, false, true) }, if writing { (0.0, 0.0) } else { per("p_mix", true, true, false) });
+        let (a, b, c, d) = (per(if few { "d_mix8_ffn" } else { "d_mix_ffn" }, false, false, true), per(if few { "d_mix8" } else { "d_mix" }, false, true, false), if writing { (0.0, 0.0) } else { per(if tall { "p_mix_ffn_tall" } else { "p_mix_ffn" }, true, false, true) }, if writing { (0.0, 0.0) } else { per(if tall { "p_mix_tall" } else { "p_mix" }, true, true, false) });
         println!("format {ty:2}, {:.2} bits: all weights in {:5.1} ms ({:4.0} GB/s) for gate and up, {:5.1} ms ({:4.0} GB/s) for down; prompts {:4.0} and {:4.0} ms for 1024 tokens", size as f64 * 8.0 / (MIDDLE * H) as f64, a.0, a.1, b.0, b.1, c.0, d.0);
     }
     Ok(())

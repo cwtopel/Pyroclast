@@ -87,10 +87,10 @@ static constexpr int ALL_WORDS = 129280, A_F8 = 43;
 DEV bool is_tagged(const void* w) { return ((u64)w & 255u) != 0; }
 DEV AnyM tagged(const u8* w) { const int f = (int)((u64)w & 255u); return {w - f, f}; }
 // `gemm` with such a matrix of `rows` rows, with TWO with gate and up, which lie one after the other. bf16 keeps its smallest numbers.
-template <bool TWO, int NW, int KS, class RowAt, class M, class XRow> DEV void gemm_any(M& m, const u8* w, int K, int r0, i64 rows, int cnt, XRow x, Acc<4, 4>& c, RowAt at) {
+template <bool TWO, int TW, int NW, int KS, class RowAt, class M, class XRow> DEV void gemm_any(M& m, const u8* w, int K, int r0, i64 rows, int cnt, XRow x, Acc<4, 4>& c, RowAt at) {
     const AnyM a = tagged(w);
     if (a.f == A_BF16) {
-        gemm<BFW, 2, NW, 4, 4, KS>(m, a.w, 0, K, r0, (int)(TWO ? 2 * rows : rows), cnt, x, c, 0, at);
+        gemm<BFW, TW, NW, 4, 4, KS>(m, a.w, 0, K, r0, (int)(TWO ? 2 * rows : rows), cnt, x, c, 0, at);
 #pragma unroll
         for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -98,7 +98,7 @@ template <bool TWO, int NW, int KS, class RowAt, class M, class XRow> DEV void g
         return;
     }
     const AnyM b = {TWO ? a.w + any_size(a.f, rows * K) : a.w, a.f};
-    gemm<ANYT, 2, NW, 4, 4, KS>(m, a.w, 0, K, r0, (int)rows, cnt, x, c, 0, AnyRows<TWO, false>{a, b, rows, K, r0});
+    gemm<ANYT, TW, NW, 4, 4, KS>(m, a.w, 0, K, r0, (int)rows, cnt, x, c, 0, AnyRows<TWO, false>{a, b, rows, K, r0});
 }
 #endif
 
@@ -509,33 +509,35 @@ template <int T> DEV void gates(const GateArgs& a) {
 PER_T(MULS)
 // The same for prompts: x is f16, results lie `stride` numbers apart per token. `rows`: see GemmArgs.
 struct PMulArgs { const u8* w; const f16* x; f32* y; i32 T, K, N, stride, rows, pad; };
-// ROWS: 128, or 256 for the kernels named _tall, which fetch the inputs half as often.
-template <int FMT, int ROWS = 128> DEV void pmul(const PMulArgs& a, const u8* s, f32 scale) {
-    LDS Tile<128, ROWS, 32> m;
-    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * ROWS;
+// ROWS: 128 with TW = 4 (256 tokens a group, 128 rows: the weights are unpacked half as often per token), or 256 with
+// TW = 2 for the kernels named _tall, which fetch the inputs half as often.
+template <int FMT, int ROWS = 128, int TW = 4> DEV void pmul(const PMulArgs& a, const u8* s, f32 scale) {
+    LDS Tile<TW * 64, ROWS, 32> m;
+    const int t0 = (a.rows ? gidy() : gid()) * TW * 64, r0 = (a.rows ? gid() : gidy()) * ROWS;
     Acc<4, 4> c;
 #ifdef MORE
-    if (is_tagged(a.w)) { gemm_any<false, ROWS / 64, 32>(m, a.w, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c, SameRow{}); scale = 1.0f; } else
+    if (is_tagged(a.w)) { gemm_any<false, TW, ROWS / 64, 32>(m, a.w, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c, SameRow{}); scale = 1.0f; } else
 #endif
-    gemm<FMT, 2, ROWS / 64, 4, 4, 32>(m, a.w, s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
-    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
+    gemm<FMT, TW, ROWS / 64, 4, 4, 32>(m, a.w, s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
+    gemm_out<TW, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
 }
-KERNEL WG(128) void p_mul_q8(PMulArgs a) { pmul<Q8>(a, a.w + (i64)a.N * a.K, 1.0f); }
-KERNEL WG(128) void p_mul_b(PMulArgs a) { pmul<BFW>(a, 0, 0.0625f); }
-KERNEL WG(128) void p_mul_k(PMulArgs a) { pmul<KR5>(a, 0, 1.0f); }
-KERNEL WG(256) void p_mul_k_tall(PMulArgs a) { pmul<KR5, 256>(a, 0, 1.0f); }
-template <int ROWS> DEV void pouta(const PMulArgs& a) {      // y is f16 here
-    LDS Tile<128, ROWS, 32> m;
-    const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * ROWS;
+KERNEL WG(256) void p_mul_q8(PMulArgs a) { pmul<Q8>(a, a.w + (i64)a.N * a.K, 1.0f); }
+KERNEL WG(256) void p_mul_b(PMulArgs a) { pmul<BFW>(a, 0, 0.0625f); }
+KERNEL WG(256) void p_mul_k(PMulArgs a) { pmul<KR5>(a, 0, 1.0f); }
+KERNEL WG(256) void p_mul_k_tall(PMulArgs a) { pmul<KR5, 256, 2>(a, 0, 1.0f); }
+template <int ROWS, int TW> DEV void pouta(const PMulArgs& a) {      // y is f16 here
+    LDS Tile<TW * 64, ROWS, 32> m;
+    const int t0 = (a.rows ? gidy() : gid()) * TW * 64, r0 = (a.rows ? gid() : gidy()) * ROWS;
     Acc<4, 4> c;
+    const f16* xb = a.x + (r0 >> 10) * 4096;
 #ifdef MORE
-    if (is_tagged(a.w)) gemm_any<false, ROWS / 64, 32>(m, a.w, 4096, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * (HEADS * HD) + (r0 >> 10) * 4096; }, c, SameRow{}); else
+    if (is_tagged(a.w)) gemm_any<false, TW, ROWS / 64, 32>(m, a.w, 4096, r0, a.N, a.T - t0, [&](int t) { return xb + (i64)(t0 + t) * (HEADS * HD); }, c, SameRow{}); else
 #endif
-    gemm<KR5, 2, ROWS / 64, 4, 4, 32>(m, a.w, 0, 4096, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * (HEADS * HD) + (r0 >> 10) * 4096; }, c);
-    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
+    gemm<KR5, TW, ROWS / 64, 4, 4, 32>(m, a.w, 0, 4096, r0, a.N, a.T - t0, [&](int t) { return xb + (i64)(t0 + t) * (HEADS * HD); }, c);
+    gemm_out<TW, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
 }
-KERNEL WG(128) void p_outa(PMulArgs a) { pouta<128>(a); }
-KERNEL WG(256) void p_outa_tall(PMulArgs a) { pouta<256>(a); }
+KERNEL WG(256) void p_outa(PMulArgs a) { pouta<128, 4>(a); }
+KERNEL WG(256) void p_outa_tall(PMulArgs a) { pouta<256, 2>(a); }
 
 // ================================================================ keys
 // A block of 4096 positions of context: the keys of the four layers that keep some, 2048 of the first three each (one for two
@@ -1512,26 +1514,26 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
 }
 // A wave's four blocks of 16 rows are two of gate and the same two of up. Row r of the tile, for groups of 128 (two waves) or 256 rows:
 struct GateUp { __attribute__((device, always_inline)) int operator()(int r) const { return (r >> 6) * 32 + (r & 31) + (r >> 5 & 1) * XM; } };
-template <class Store> DEV void meet_out(const Acc<4, 4>& c, Store store) {
+template <int TW, class Store> DEV void meet_out(const Acc<4, 4>& c, Store store) {
     const int l = tid(), wave = l >> 5, n = l & 31;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 2; ++i)
 #pragma unroll
-            for (int q = 0; q < 8; ++q) store(mm_token((wave & 1) * 64 + j * 16, n, q), (wave >> 1) * 32 + i * 16 + (n & 15), meet(c.c[j][i][q], c.c[j][i + 2][q]));
+            for (int q = 0; q < 8; ++q) store(mm_token((wave % TW) * 64 + j * 16, n, q), (wave / TW) * 32 + i * 16 + (n & 15), meet(c.c[j][i][q], c.c[j][i + 2][q]));
 }
-// The expert that every token uses, first half: y [T][XM].
+// The expert that every token uses, first half: y [T][XM]. 256 tokens a group, as the other GEMMs of prompts.
 struct PSharedArgs { const u8* w; const f16* x; f16* y; i32 T, pad; };
-KERNEL WG(128) void p_shared1(PSharedArgs a) {
-    LDS Tile<128, 128, 32> m;
-    const int g = gid(), t0 = gidy() * 128;
+KERNEL WG(256) void p_shared1(PSharedArgs a) {
+    LDS Tile<256, 128, 32> m;
+    const int g = gid(), t0 = gidy() * 256;
     Acc<4, 4> c;
 #ifdef MORE
-    if (is_tagged(a.w)) gemm_any<true, 2, 32>(m, a.w, H, g * 64, XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, GateUp{}); else
+    if (is_tagged(a.w)) gemm_any<true, 4, 2, 32>(m, a.w, H, g * 64, XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, GateUp{}); else
 #endif
-    gemm<KR5, 2, 2, 4, 4, 32>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, 0, GateUp{});
-    meet_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
+    gemm<KR5, 4, 2, 4, 4, 32>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, 0, GateUp{});
+    meet_out<4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
@@ -1556,7 +1558,7 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{});
     }
 #endif
-    meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
+    meet_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;

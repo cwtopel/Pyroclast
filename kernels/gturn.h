@@ -10,7 +10,11 @@ DEV f32 bend(f32 v) { return 30.0f * __ocml_tanh_f32(v * (1.0f / 30.0f)); }     
 // apart. A lane has pieces of 4 values TURN_LANES apart, so that a wave reads and writes whole lines.
 #define TURN_ROWS (WIDE / 4 / TURN_LANES)
 static_assert(TURN_ROWS * TURN_LANES * 4 == WIDE);
+#ifdef MIX_SUMS                                            // sx: where the sums of x go, see mix.h, or 0
+struct TurnArgs { const f32* y; const f32* wy; f32* h; const f32* wx; f16* x; f32 scale; i32 parts; f32* sx; };
+#else
 struct TurnArgs { const f32* y; const f32* wy; f32* h; const f32* wx; f16* x; f32 scale; i32 parts; };
+#endif
 KERNEL WG(TURN_LANES) void g_turn(TurnArgs a) {
     LDS f32 r[TURN_LANES / 32];
     const int t = gid(), l = tid(), at = l * 4;
@@ -48,5 +52,17 @@ KERNEL WG(TURN_LANES) void g_turn(TurnArgs a) {
     const f32 k = norm(h);
     const f32x4* wx = (const f32x4*)(a.wx + at);
 #pragma unroll
-    for (int j = 0; j < TURN_ROWS; ++j) { const f32x4 v = h[j] * k * wx[j * TURN_LANES]; ((f16x4*)(a.x + (i64)t * WIDE + at))[j * TURN_LANES] = (f16x4){(f16)v.x, (f16)v.y, (f16)v.z, (f16)v.w}; }
+    for (int j = 0; j < TURN_ROWS; ++j) { const f32x4 v = h[j] * k * wx[j * TURN_LANES]; ((f16x4*)(a.x + (i64)t * WIDE + at))[j * TURN_LANES] = (f16x4){(f16)v.x, (f16)v.y, (f16)v.z, (f16)v.w};
+#ifdef MIX_SUMS
+        h[j] = v;
+#endif
+    }
+#ifdef MIX_SUMS
+    if (a.sx)
+#pragma unroll
+        for (int j = 0; j < TURN_ROWS; ++j) {
+            const f32 s = lane_sum<8>((f32)(f16)h[j].x + (f32)(f16)h[j].y + (f32)(f16)h[j].z + (f32)(f16)h[j].w);
+            if ((l & 7) == 0) a.sx[(j * TURN_LANES + l) / 8 * 16 + t] = s;
+        }
+#endif
 }

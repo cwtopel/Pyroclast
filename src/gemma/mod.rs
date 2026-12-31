@@ -9,6 +9,7 @@ pub mod draft;
 pub mod eyes;
 pub mod kvq;
 pub mod moe;
+pub mod stamps;
 pub mod test;
 
 /// Tokens that the layers near see. The others are far and see the whole chat: every sixth layer.

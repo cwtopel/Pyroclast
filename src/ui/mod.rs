@@ -230,7 +230,6 @@ const NOBODY_ELSE: &str = "Content-Security-Policy: default-src 'none'; script-s
 fn reply(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool) -> std::io::Result<()> {
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n{NOBODY_ELSE}Connection: {}\r\n\r\n{body}", reason(code), body.len(), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
-
 /// The engine inherits the connections that are open when it starts (on Windows), so closing ours would not end them: the page would wait
 /// for the end of an answer for ever. Hence the shutdown.
 fn serve(s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
@@ -254,6 +253,11 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/get.js" => Some(("text/javascript", include_str!("page/get.js"))),
             "/chat.js" => Some(("text/javascript", include_str!("page/chat.js"))),
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
+            "/makers/deepseek.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/deepseek.svg"))),
+            "/makers/gemma.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/gemma.svg"))),
+            "/makers/meta.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/meta.svg"))),
+            "/makers/mistral.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/mistral.svg"))),
+            "/makers/qwen.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/qwen.svg"))),
             _ => None,
         };
         match (rq.method.as_str(), file) {

@@ -42,6 +42,19 @@ enum {
 #define DENSE_FEW(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt_iq<T, LPR, RW, NW, ACT>(w, s, x, group, rows, __VA_ARGS__)
 #else
 #define DENSE_FEW DENSE
+#define FEW_RW 4
+#endif
+// Q8_0 3072-column projection and output head in the standard build: stream single-pass (T <= 6) weights without cache allocation.
+#if defined(ANY) || defined(IQ)
+#define DENSE_FEW_3072 DENSE_FEW
+#else
+#define DENSE_FEW_3072(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt<Q8, T, LPR, RW, NW, ACT, true>(w, s, x, group, rows, __VA_ARGS__)
+#endif
+// Kernels for prompts beside i-quants that are faster on RDNA 3 with all registers for 8 waves; as RDNA 4's in gemm.h.
+#if defined(IQ) && !RDNA2 && !RDNA4
+#define RDNA3_W8 __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
+#define RDNA3_W8
 #endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
@@ -52,10 +65,10 @@ struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };  
     }
 #define GEMVS(T)                                                                                                 \
     GEMV(d_gemv_768, T, 8, 4, 3, false, DENSE)                    /* 16 rows per group */                               \
-    GEMV(d_gemv_1536, T, 16, 4, 3, false, DENSE_FEW)                  /* 8 rows per group */                                \
-    GEMV(d_gemv_3072, T, 32, 4, 3, false, DENSE_FEW)                  /* 4 rows per group, as the rest */                   \
+    GEMV(d_gemv_1536, T, 16, FEW_RW, 3, false, DENSE_FEW)             /* 2 FEW_RW rows per group */                           \
+    GEMV(d_gemv_3072, T, 32, FEW_RW, 3, false, DENSE_FEW_3072)           /* FEW_RW rows per group, the rest 4 */                   \
     GEMV(d_gemv_3072_act, T, 32, 4, 3, true, DENSE)                                                                     \
-    GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE)                                                                        \
+    GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE_FEW)                                                                        \
     GEMV(d_gemv_6144, T, 32, 4, 6, false, DENSE)                                                                        \
     GEMV(d_gemv_12288, T, 32, 4, 12, false, DENSE)
 PER_T(GEMVS)
@@ -276,7 +289,7 @@ struct ChooseArgs { RouterArgs r; RouteArgs o; GemvArgs g; u32* done; };
 template <int T> DEV void choose(const ChooseArgs& a) {
     const int g = gid();
     if (g >= CHOOSERS) {
-        DENSE_FEW(T, 32, 4, 3, false, a.g.w, a.g.s, a.g.x, g - CHOOSERS, a.g.rows, [&](int t, int r, f32 v) { a.g.y[(i64)t * a.g.rows + r] = v; });
+        DENSE_FEW(T, 32, FEW_RW, 3, false, a.g.w, a.g.s, a.g.x, g - CHOOSERS, a.g.rows, [&](int t, int r, f32 v) { a.g.y[(i64)t * a.g.rows + r] = v; });
         return;
     }
     LDS u32 last;
@@ -306,11 +319,11 @@ struct FfnArgs {
 // Experts of token t: route[t], input ex + t * columns, output ey[t][expert][rows]. Every wave of a group has its own rows.
 template <int T> DEV void ffn1(const FfnArgs& a) {
     const int g = gid();
-    if (g < 1024) {
-        DENSE_FEW(T, 32, 4, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
+    if (g < I / FEW_RW) {
+        DENSE_FEW(T, 32, FEW_RW, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
         return;
     }
-    const int unit = (g - 1024) * 3 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
+    const int unit = (g - I / FEW_RW) * 3 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
@@ -374,36 +387,60 @@ DEV void columns(const u8* w, const f32* x, int q, f32* y) {
     f32* o = y + q * 128 + lane * 2;
     o[0] = a[0]; o[1] = a[1]; o[64] = a[2]; o[65] = a[3];
 }
-template <int T> DEV void ffn2(const FfnArgs& a) {
-#ifdef IQ
-    if (!x_mx(x_kind(a.arena) >> 6)) {                     // whole rows, 16 per group
-        const int g = gid(), e = g / X_SECOND, t = e / KX, k = e % KX;
-        if (t >= T) { DENSE_FEW(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * X_SECOND, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; }); return; }
-        const i32 slot = a.route[t].slots[k];
-        if (slot < 0) return;
-        x_whole(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % X_SECOND, [&](int r, f32 v) { a.ey[e * L + r] = v; });
-        return;
-    }
-#endif
-    const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
-    if (t >= T) {                                          // the experts come first: their waves take longest
-        DENSE_FEW(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
-        return;
-    }
+// Second matrices: the experts' of each token, then, in the groups past them, the shared expert's; the experts come first because their waves take
+// longest. A layer's experts lie in one of three ways (`Layout` in src/nemochonk/iq.rs), and each has a kernel of its own: together they need so much
+// memory a group that a pair of compute units has place for two or three at a time. `second_size` in graph.rs has their groups.
+// PER: groups per expert. shared(group), expert(its slot, input, group, output).
+template <int T, int PER, class Shared, class Expert> DEV void ffn2(const FfnArgs& a, Shared shared, Expert expert) {
+    const int g = gid(), e = g / PER, t = e / KX, k = e % KX;
+    if (t >= T) { shared(g - T * KX * PER); return; }
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+    expert(slot, a.ex + e * I, g % PER, a.ey + e * L);
+}
+template <int T> DEV void shared2(const FfnArgs& a, int group) {
+    DENSE_FEW(T, 32, FEW_RW, 4, false, a.sw, a.ss, a.sx, group, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+}
+template <int T> DEV void ffn2_columns(const FfnArgs& a) {     // only the columns that count
+    ffn2<T, 6>(a, [&](int group) { shared2<T>(a, group); }, [&](i32 slot, const f32* x, int q, f32* y) {
 #ifdef ANY
-    x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % 6, a.ey + e * L);
+        x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, x, q, y);
 #elif defined(IQ)
-    columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), a.ex + e * I, g % 6, a.ey + e * L);
+        columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x, q, y);
 #else
-    columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, g % 6, a.ey + e * L);
+        columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, x, q, y);
 #endif
+    });
 }
 #define FFN(T)                                                  \
     KERNEL WG(96) void d_ffn1_t##T(FfnArgs a) { ffn1<T>(a); }   \
-    KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2<T>(a); }
+    KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2_columns<T>(a); }
 PER_T(FFN)
+#ifdef IQ
+template <int T> DEV void ffn2_whole(const FfnArgs& a) {       // whole rows, L / X_SECOND per group
+    ffn2<T, X_SECOND>(a, [&](int group) { shared2<T>(a, group); }, [&](i32 slot, const f32* x, int q, f32* y) {
+        x_whole(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, x, q, [&](int r, f32 v) { y[r] = v; });
+    });
+}
+template <int T> DEV void ffn2_col4(const FfnArgs& a) {        // columns by fours, 16 waves per group; of the shared expert it takes 4 x 4 rows
+    LDS union {
+        struct { f32 part[16][128]; u32x2 book[512]; } expert;
+        f32 shared[4][4][4][T];
+    } own;
+    ffn2<T, 6>(a, [&](int group) {
+        const int quarter = tid() >> 7;
+        gemvt_iq_in<T, 32, 4, 4, false>(own.shared[quarter], tid() & 127, a.sw, a.ss, a.sx, group * 4 + quarter, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+    }, [&](i32 slot, const f32* x, int q, f32* y) {
+        const u8* w = x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63);
+        if ((x_kind(a.arena) >> 6) - 32 == F_IQ3S) x_col4<true>(w, x, q, y, own.expert.part, own.expert.book);
+        else x_col4<false>(w, x, q, y, own.expert.part, own.expert.book);
+    });
+}
+#define FFN2_IQ(T)                                                              \
+    KERNEL WG(128) void d_ffn2_whole_t##T(FfnArgs a) { ffn2_whole<T>(a); }      \
+    KERNEL WG(512) void d_ffn2_col4_t##T(FfnArgs a) { ffn2_col4<T>(a); }
+PER_T(FFN2_IQ)
+#endif
 
 // Sums the experts in rank order (no atomics: the same result every run). If some were cold, waits here, on the GPU,
 // for the CPU's sum; nothing else in the pipeline ever waits for the host.
@@ -518,34 +555,57 @@ DEV void gdp_chats(const GdpArgs& g, const Chats& c) {
 }
 KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 
+// The kernels *_ahead give the same numbers as those without it, sooner: see `gemm_ahead`. `Module::get` prefers them.
+#if defined(__GFX11__) && !RDNA4 && !RDNA2 && !defined(ANY) && !defined(IQ)
+#define READS_AHEAD 1
+#else
+#define READS_AHEAD 0
+#endif
 // 128 tokens x 128 rows per group; shape picked by measurement
 #ifdef ANY
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a); }
 #elif defined(IQ)
-KERNEL WG(256) void p_gemm(GemmArgs a) { dense_iq<false>(a); }
-KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
+KERNEL WG(256) RDNA3_W8 void p_gemm(GemmArgs a) { dense_iq<false>(a); }
+KERNEL WG(256) RDNA3_W8 void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
 #else
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
+#endif
+#if READS_AHEAD
+KERNEL WG(128) void p_gemm_ahead(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32, true>(a); }
+KERNEL WG(128) void p_gemm_act_ahead(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32, true>(a); }
 #endif
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
 // made this take four times as long.
-KERNEL WG(256) void p_gate(GateArgs a) {
+template <bool AHEAD> DEV void gate_rows(const GateArgs& a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, r0 = gid() * 128;
     auto xr = [&](int t) { return a.x + (i64)(t0 + t) * H; };
     Acc<4, 2> hi, lo;
-    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
-    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)(a.gate + EXPERTS * H), 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    const u8 *w = (const u8*)a.gate, *w2 = (const u8*)(a.gate + EXPERTS * H);
+#if READS_AHEAD
+    if constexpr (AHEAD) {
+        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    } else
+#endif
+    {
+        gemm<F16P, 2, 4, 4, 2, 32>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm<F16P, 2, 4, 4, 2, 32>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 2; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
     gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
 }
+KERNEL WG(256) void p_gate(GateArgs a) { gate_rows<false>(a); }
+#if READS_AHEAD
+KERNEL WG(256) void p_gate_ahead(GateArgs a) { gate_rows<true>(a); }
+#endif
 
 struct PRouteArgs { const f32* logits; const f32* bias; u32* ids; f32* wts; };
 KERNEL WG(32) void p_route(PRouteArgs a) {
@@ -580,11 +640,16 @@ KERNEL WG(128) void p_expert1(ExpertArgs a) {
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<64, 256, 64> m;
+#ifdef IQ
+    LDS u32x2 book[512];
+#endif
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#if defined(ANY) || defined(IQ)
+#if defined(ANY)
     x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#elif defined(IQ)
+    x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c, book);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 1, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
@@ -593,7 +658,7 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
 }
 
 // The same for up to 128 tokens: twice as many share each read and unpacking of the weights. The numbers come out the same.
-KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
+KERNEL WG(256) RDNA3_W8 void p_expert1_wide(ExpertArgs a) {
     LDS Tile<128, 256, 32> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
@@ -607,17 +672,33 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
+#ifdef IQ
+    LDS u32x2 book[512];
+#endif
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#if defined(ANY) || defined(IQ)
+#if defined(ANY)
     x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#elif defined(IQ)
+    x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c, book);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
+#if READS_AHEAD
+KERNEL WG(256) void p_expert2_wide_ahead(ExpertArgs a) {
+    LDS Tile<128, 256, 32> m;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
+    Acc<4, 4> c;
+    const u8* w = g.expert + W_NIB + W_SCL;
+    gemm_ahead<MX4C, 2, 4, 4, 4, 32, true, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+}
+#endif
 
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.
 struct PMergeArgs { const f32* wts; const u8* on_gpu; const f32* part; const f32* cpu; const f32* norm; f16* out; f32 eps; };
@@ -1068,7 +1149,7 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
 #if defined(ANY) || defined(IQ)
-    x_rows(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+    x_rows<256>(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
 #else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });

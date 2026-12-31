@@ -190,6 +190,9 @@ check("a whole file as tool argument is valid Python", good, f"{len(a.get('conte
 # not asked for, but with a city to use: with none, the argument is a near tie that the smallest rounding difference flips
 c, r = post({"messages": [u("Hello there! I fly to Paris tomorrow.")], "tools": T, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": 60, "temperature": 0})
 check("forced tool", c == 200 and r["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather" and r["choices"][0]["finish_reason"] == "tool_calls")
+if arch == "nemochonk":  # at `max` it wants to think first, even within a call that has begun
+    c, r = post({"messages": [u("Hello there! I fly to Paris tomorrow.")], "tools": T, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "max_tokens": 60, "temperature": 0, "reasoning_effort": "max"})
+    check("forced tool at the highest effort", c == 200 and [x["function"]["name"] for x in r["choices"][0]["message"].get("tool_calls") or []] == ["get_weather"], json.dumps(r["choices"][0]["message"])[:150])
 c, r = post({"messages": [u("Weather in Rome?")], "tools": T, "tool_choice": "required", "temperature": 0})
 check("required tool", c == 200 and r["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather")
 

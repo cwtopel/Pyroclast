@@ -10,6 +10,7 @@
 #define KV_NEAR 8                                          // heads of keys and values in the layers near, and far
 #define KV_FAR 2
 #else
+#define MIX_SUMS                                           // see mix.h
 #define WIDE 5376
 #define HEADS 32
 #define KV_NEAR 16

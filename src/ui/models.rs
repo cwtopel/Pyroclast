@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The names --model knows and what the page calls them.
-const KNOWN: [(&str, &str); 15] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
+const KNOWN: [(&str, &str); 16] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4", "Qwen4 35B-A3B, 8-bit"), ("qwen4-4bit", "Qwen4 35B-A3B, 4-bit"), ("qwen4-3bit", "Qwen4 35B-A3B, 3-bit"), ("qwen4-unbound", "Qwen4 35B-A3B Unbound"),
         ("muse", "Muse Glimmer 1.5 30B"), ("muse-int4", "Muse Glimmer 1.5 30B, INT4"), ("muse-3bit", "Muse Glimmer 1.5 30B, 3-bit"), ("muse-ora", "Muse Glimmer 1.5 30B, Ora 3.1 bpw"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek V4.1 Flash"),
-        ("gemma-26b-qat", "Gemma 4 26B-A4B, 4-bit QAT"), ("gemma-26b", "Gemma 4 26B-A4B, 4-bit"), ("gemma-26b-8bit", "Gemma 4 26B-A4B, 8-bit"), ("gemma-31b", "Gemma 4 31B")];
+        ("gemma-26b-qat", "Gemma 4 26B-A4B, 4-bit QAT"), ("gemma-26b", "Gemma 4 26B-A4B, 4-bit"), ("gemma-26b-8bit", "Gemma 4 26B-A4B, 8-bit"), ("gemma-31b-qat", "Gemma 4 31B, 4-bit QAT"), ("gemma-31b", "Gemma 4 31B")];
 
 /// The models Pyroclast has GPU code for, and anything else. The order is that of the page.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -94,6 +94,7 @@ pub fn id(p: &Path) -> String { format!("{:016x}", p.to_string_lossy().bytes().f
 
 /// Every model in these folders, sorted as the page shows them.
 pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
+    gguf::look_also(folders.to_vec());
     let mut all = vec![];
     for f in folders { files(f, 4, &mut all); }
     all.sort();
@@ -108,12 +109,16 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
         groups.entry((p.parent().unwrap_or(Path::new("")).into(), name.into(), of)).or_default().push((i, p.clone(), bytes));
     }
     let known: Vec<(PathBuf, usize)> = KNOWN.iter().enumerate().filter_map(|(i, k)| Some((crate::model_dir(&args(k.0)?).ok()?, i))).collect();
+    // parts of one model in several folders: the folder with the first one stands for the model
+    let first: Vec<(String, usize)> = groups.iter().filter(|g| g.1.iter().any(|p| p.0 == 1)).map(|g| (g.0 .1.clone(), g.0 .2)).collect();
+    groups.retain(|k, parts| parts.iter().any(|p| p.0 == 1) || !first.contains(&(k.1.clone(), k.2)));
     let mut found: Vec<Found> = groups.into_iter().map(|((dir, name, of), mut parts)| {
         parts.sort();
         let file = parts[0].1.clone();
         let short = known.iter().find(|k| k.0 == file || k.0 == dir).map(|k| KNOWN[k.1]); // NemoChonk's is a folder
         let (base, quant, bits) = quant(&name);
-        let missing: Vec<usize> = (1..=of).filter(|i| !parts.iter().any(|p| p.0 == *i)).collect();
+        let far: Vec<usize> = gguf::elsewhere(&parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>()).iter().map(|p| part(&p.file_name().unwrap_or_default().to_string_lossy()).1).collect();
+        let missing: Vec<usize> = (1..=of).filter(|i| !parts.iter().any(|p| p.0 == *i) && !far.contains(i)).collect();
         let verdict = with_parts(check(&file), &missing, of);
         let mut f = Found { id: id(&file), known: None, title: base, quant, bits, bytes: parts.iter().map(|p| p.2).sum(), parts: parts.into_iter().map(|p| (p.1, p.2)).collect(), pictures: false, verdict, file, name };
         if f.verdict.ok {

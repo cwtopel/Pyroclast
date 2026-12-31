@@ -1,4 +1,4 @@
-// "Get models": what can be downloaded from Hugging Face and what belongs to it. The models in OFFERS have fixed lists of files.
+// Models to download: what can be downloaded from Hugging Face and what belongs to it. The models in OFFERS have fixed lists of files.
 // Of any other one the first megabytes are read before the download, which is where a file says what is in it: the same check as for the
 // files on this PC then says whether it can run.
 //
@@ -32,9 +32,10 @@ const QWEN_EYES: Take = t(QWEN, "mmproj-BF16.gguf", "Qwen4-35B-A3B-GGUF", Role::
 const META: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const NEXT: &str = "unsloth/Qwen3.8-Flash-Next-GGUF";
 const G31: &str = "unsloth/gemma-4-31B-it-GGUF";
+const G31Q: &str = "unsloth/gemma-4-31B-it-qat-GGUF";
 const G26: &str = "unsloth/gemma-4-26B-A4B-it-GGUF";
 const G26Q: &str = "unsloth/gemma-4-26B-A4B-it-qat-GGUF";
-const OFFERS: [Offer; 14] = [
+const OFFERS: [Offer; 15] = [
     Offer { id: "qwen4-4bit", file: "Qwen4-35B-A3B-UD-Q4_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q4_K_XL", bits: 4, about: "Fast, and a good all-rounder for chat and code.",
         take: &[t(QWEN, "UD-Q4_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", Role::Model), QWEN_EYES] },
     Offer { id: "qwen4-3bit", file: "Qwen4-35B-A3B-UD-Q3_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q3_K_XL", bits: 3, about: "For cards with 12 or 16 GB: faster there than the 4-bit file, but less exact.",
@@ -61,6 +62,8 @@ const OFFERS: [Offer; 14] = [
         take: &[t(G26, "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", "gemma-4-26B-A4B-it-GGUF", Role::Model), t(G26, "mtp-gemma-4-26B-A4B-it.gguf", "gemma-4-26B-A4B-it-GGUF", Role::Draft), t(G26, "mmproj-BF16.gguf", "gemma-4-26B-A4B-it-GGUF", Role::Eyes)] },
     Offer { id: "gemma-26b-8bit", file: "gemma-4-26B-A4B-it-UD-Q8_K_XL", kind: Kind::Gemma26, title: "Gemma 4 26B-A4B", quant: "UD-Q8_K_XL", bits: 8, about: "Closest to the original model. With 24 GB on the card about a third of it stays in RAM.",
         take: &[t(G26, "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf", "gemma-4-26B-A4B-it-GGUF", Role::Model), t(G26, "mtp-gemma-4-26B-A4B-it.gguf", "gemma-4-26B-A4B-it-GGUF", Role::Draft), t(G26, "mmproj-BF16.gguf", "gemma-4-26B-A4B-it-GGUF", Role::Eyes)] },
+    Offer { id: "gemma-31b-qat", file: "gemma-4-31B-it-qat-UD-Q4_K_XL", kind: Kind::Gemma31, title: "Gemma 4 31B", quant: "QAT-UD-Q4_K_XL", bits: 4, about: "Google's larger model, trained by Google to lose little in 4 bits. Lies on a 24 GB card as a whole, with chats of about 35K tokens.",
+        take: &[t(G31Q, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf", "gemma-4-31B-it-qat-GGUF", Role::Model), t(G31Q, "mtp-gemma-4-31B-it.gguf", "gemma-4-31B-it-qat-GGUF", Role::Draft), t(G31Q, "mmproj-BF16.gguf", "gemma-4-31B-it-qat-GGUF", Role::Eyes)] },
     Offer { id: "gemma-31b", file: "gemma-4-31B-it-Q4_K_S", kind: Kind::Gemma31, title: "Gemma 4 31B", quant: "Q4_K_S", bits: 4, about: "Google's larger model lies on the graphics card as a whole, for cards with 24 GB. Chats of about 35K tokens, longer ones with chat memory in fewer bits.",
         take: &[t(G31, "gemma-4-31B-it-Q4_K_S.gguf", "gemma-4-31B-it-GGUF", Role::Model), t(G31, "mtp-gemma-4-31B-it.gguf", "gemma-4-31B-it-GGUF", Role::Draft), t(G31, "mmproj-BF16.gguf", "gemma-4-31B-it-GGUF", Role::Eyes)] },
     Offer { id: "flash-next", file: "Qwen3.8-Flash-Next-UD-Q4_K_XL", kind: Kind::FlashNext, title: "Qwen3.8-Flash-Next", quant: "UD-Q4_K_XL", bits: 4, about: "Much larger than Qwen4 35B. Made and tested with 96 GB of RAM.",
@@ -263,10 +266,10 @@ impl Hub {
 
     /// The models of our list. Nothing is asked for on the internet, so the sizes are those of the files on the day they were tested.
     pub fn offers(card: f64, ram: f64) -> String {
-        const SIZES: [(&str, u64, u64, u64); 14] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
+        const SIZES: [(&str, u64, u64, u64); 15] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
             ("nemochonk", 53_382_543_904, 3_530_492_736, 60_288_515_360), ("muse-3bit", 12_627_774_976, 1_883_980_192, 16_176_048_928), ("muse-int4", 15_686_273_440, 1_883_980_192, 19_234_547_392), ("muse", 20_137_128_224, 1_573_620_736, 25_563_535_680),
             ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879),
-            ("gemma-26b-qat", 14_249_047_104, 251_939_328, 15_695_814_688), ("gemma-26b", 16_947_541_728, 461_766_816, 18_604_136_800), ("gemma-26b-8bit", 27_636_232_928, 461_766_816, 29_292_828_000), ("gemma-31b", 17_399_835_584, 514_687_104, 19_115_249_184)];
+            ("gemma-26b-qat", 14_249_047_104, 251_939_328, 15_695_814_688), ("gemma-26b", 16_947_541_728, 461_766_816, 18_604_136_800), ("gemma-26b-8bit", 27_636_232_928, 461_766_816, 29_292_828_000), ("gemma-31b-qat", 17_287_670_048, 279_955_968, 18_768_352_512), ("gemma-31b", 17_399_835_584, 514_687_104, 19_115_249_184)];
         let list: Vec<String> = OFFERS.iter().map(|o| {
             let (_, main, draft, all) = SIZES.iter().find(|s| s.0 == o.id).unwrap();
             let (level, say) = fit(o.kind, *main, *draft, card, ram);

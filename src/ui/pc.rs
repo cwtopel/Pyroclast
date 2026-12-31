@@ -214,7 +214,7 @@ mod imp {
     pub fn runtime() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("PYROCLAST_HIP") { return Some(PathBuf::from(p)).filter(|p| p.exists()); }
         let d = crate::hip::rocm_dir()?;
-        ["lib", "bin"].iter().flat_map(|l| std::fs::read_dir(d.join(l)).into_iter().flatten().flatten()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libamdhip64.so")))
+        ["lib", "lib64", "bin"].iter().flat_map(|l| std::fs::read_dir(d.join(l)).into_iter().flatten().flatten()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libamdhip64.so")))
     }
     pub fn other_runtime() -> Option<PathBuf> { None }
     /// ROCm talks to the card through this file, which often belongs to a group of its own.

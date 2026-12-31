@@ -987,18 +987,32 @@ template <bool CUT, int C> DEV u32 four_chances(Scores& ex, Operand (&chances)[P
     mx = __builtin_fmaxf(mx, as_f32(xmask<8>(as_u32(mx))));
     mx = __builtin_fmaxf(mx, as_f32(swap16(as_u32(mx))));
     const f32 mn = __builtin_fmaxf(m, mx), alpha = chance(m - mn);
-    f32 ps = 0, most = 0;                                  // most: the largest chance of the lane
+    f32 of[4], most = 0;                                   // most: the largest chance of the lane
     f16x4 upper, lower;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const f32 p = chance(s[i] - mn), v = p * 16384.0f;
-        ps += p;
+        of[i] = p;
         most = __builtin_fmaxf(most, p);
         upper[i] = (f16)v;
         lower[i] = (f16)(v - (f32)upper[i]);
     }
-    ps += as_f32(xmask<8>(as_u32(ps)));
-    ps += as_f32(swap16(as_u32(ps)));
+    // Added in the order of `one_token`: the even positions one after another, the odd ones too, then both. A pass that begins before a multiple of
+    // `unit` and one that begins there share that unit's keys between the two kernels otherwise, and must give the same bits.
+    f32 ps = 0;
+#pragma unroll
+    for (int o = 0; o < 2; ++o) {
+        f32 c = of[o] + of[o + 2];                         // right in quarter 0, then in one more with each turn
+#pragma unroll
+        for (int q = 1; q < 4; ++q) {
+            const f32 before = as_f32(xmask<8>(q == 2 ? swap16(as_u32(c)) : as_u32(c)));
+            if (quarter == q) c = before + of[o] + of[o + 2];
+        }
+        const f32 last = as_f32(xmask<8>(as_u32(c)));
+        if (quarter == 2) c = last;
+        const f32 other = as_f32(swap16(as_u32(c)));
+        ps += quarter < 2 ? other : c;
+    }
     sum = __builtin_fmaf(sum, alpha, ps);
     m = mn;
     if (n < 8) fades[w][n & 1][n >> 1] = alpha;
@@ -1454,5 +1468,6 @@ KERNEL WG(128) void p_sum_back(AttnArgs a) { join<true>(a, PA_SPLIT); }
 
 #include "musejoint.h"
 #include "dflash.h"
+#define MIX_TALL                                           // also groups of 256 rows for prompts, on RDNA 4
 #include "mix.h"
 #include "museeyes.h"

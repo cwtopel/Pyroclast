@@ -80,7 +80,45 @@ pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
     if held { hip::host_unregister(hold); }
     free_host(hold, spare);
+    let n = settled(n, each, |i| hip::host_unregister(unsafe { p.add(i * each) }), crate::win::free_commit, std::time::Duration::from_secs(4));
     pins::LOCKED.fetch_add(n * each, Relaxed);
     pins::pretend();
     n
+}
+/// Windows counts page-locked RAM twice in what it can promise to all programs, and makes the page file larger for it. With little room on the
+/// drive nothing is left after a large model, and the driver gives up at its next request (error 719). So this waits until some is left again,
+/// and if that does not come, releases pieces from the end, 4 GiB at most: that is enough where it helps, and everything unlocked is read more slowly.
+/// `n` pieces are locked; returns how many stay.
+fn settled(mut n: usize, each: usize, release: impl Fn(usize), left: impl Fn() -> Option<usize>, patience: std::time::Duration) -> usize {
+    const LEAST: usize = 1 << 30; // the loader's threads take less; Windows makes the page file larger only when it must, so more hardly ever comes
+    let before = n;
+    let mut until = std::time::Instant::now() + patience;
+    while n > 0 && (before - n) * each < 4 << 30 && left().is_some_and(|l| l < LEAST) {
+        if std::time::Instant::now() < until { std::thread::sleep(patience / 80); continue; }
+        for _ in 0..((1 << 30) / each).clamp(1, n) { n -= 1; release(n); }
+        until = std::time::Instant::now() + patience / 20;
+    }
+    if n < before { eprintln!("  Windows is short of memory for all programs together: {:.1} GiB less is page-locked. A larger page file or more room on its drive helps", ((before - n) * each) as f64 / (1u64 << 30) as f64); }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    #[test] fn locked_ram_leaves_windows_room() {
+        const G: usize = 1 << 30;
+        let run = |n: usize, start: usize, grows: usize| {
+            let (left, gone) = (Cell::new(start), Cell::new(0));
+            let r = settled(n, G / 4, |_| { left.set(left.get() + G / 4); gone.set(gone.get() + 1); }, || { left.set(left.get() + grows); Some(left.get()) }, std::time::Duration::from_millis(80));
+            assert_eq!(r + gone.get(), n);
+            r
+        };
+        assert_eq!(run(100, 5 * G, 0), 100);      // enough from the start
+        assert_eq!(run(100, 0, G / 4), 100);      // the page file grows meanwhile
+        assert_eq!(run(100, G / 2, 0), 96);       // it does not: 1 GiB goes
+        assert_eq!(settled(100, G / 4, |_| {}, || Some(0), std::time::Duration::ZERO), 84); // nothing helps: 4 GiB, not all
+        assert_eq!(run(2, 0, 0), 0);              // nothing more to give
+        assert_eq!(settled(7, G, |_| unreachable!(), || None, std::time::Duration::ZERO), 7); // Linux
+    }
 }

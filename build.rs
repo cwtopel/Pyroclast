@@ -116,7 +116,7 @@ fn main() {
                 .args((*name == "qwen4n").then_some("-DNV4"))
                 .args(["-DMOE", "-DANY", "-DMORE"].iter().filter(|_| *name == "gemmax"))
                 .args((*name == "gemmadx").then_some("-DMOE"))
-                .args(matches!(*name, "deepseek" | "deepseekm" | "muse" | "gemma" | "gemmax" | "gemmad" | "gemmadx").then(|| format!("-I{}", out.display())))
+                .args(matches!(*name, "qwen4g" | "deepseek" | "deepseekm" | "muse" | "gemma" | "gemmax" | "gemmad" | "gemmadx").then(|| format!("-I{}", out.display())))
                 .args(matches!(*name, "qwen4i" | "nemochonki" | "nemochonkm").then(|| ["-DIQ".to_string(), format!("-I{}", out.display())]).into_iter().flatten())
                 .arg(format!("--rocm-path={}", rocm.display()))
                 .arg(format!("--rocm-device-lib-path={}", bitcode.display()))

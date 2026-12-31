@@ -137,7 +137,7 @@ fn compare() -> bool { matches!(std::env::var("PYROCLAST_ANY").as_deref(), Ok("1
 #[derive(Clone, Copy, PartialEq)]
 enum Way { Own, Any, Iq }
 /// Formats of large matrices with 1 to 6 bits per weight, in blocks of 256.
-fn few_bits(ty: u32) -> bool { mixed::ALL.contains(&ty) && ty != gguf::Q8_0 && ty != gguf::Q2_0 }
+fn few_bits(ty: u32) -> bool { mixed::ALL.contains(&ty) && !matches!(ty, gguf::Q8_0 | gguf::Q4_0 | gguf::Q2_0) }
 /// Formats of large matrices that become 8 bits per weight where the kernels only take that.
 fn to_eight(t: &gguf::Tensor) -> bool { few_bits(t.ty) && t.dims[0] % 256 == 0 || any::fits(t.ty) || matches!(t.ty, gguf::IQ4_NL | gguf::Q4_1 | gguf::Q5_1) }
 /// Those that the kernels for i-quants read (`iq_pick` in iqn.h); the others are rounded to 8 bits there.
@@ -172,7 +172,9 @@ impl Loader<'_> {
     fn mat(&mut self, names: &[(String, usize)], k: usize) -> Result<Mat, String> {
         if self.way == Way::Any { return self.any_mat(names, k); }
         let n: usize = names.iter().map(|x| x.1).sum();
-        let w = self.v.get(n * k / 32 * 34);
+        // Scales for whole groups: on RDNA 2 the kernels beside i-quants load up to 32 rows at once (FEW_RW in kernels/iqn.h) and drop those past n.
+        let scales = if self.way == Way::Iq { n.next_multiple_of(32) } else { n };
+        let w = self.v.get(n * k + scales * k / 32 * 2);
         let m = Mat { w, s: w + (n * k) as Ptr, k, n };
         let mut at = 0;
         for (name, rows) in names {
@@ -511,15 +513,17 @@ impl Model {
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     /// See `Lists`: the kernels need no expert's number.
     pub fn mark(&self) -> u32 { 0 }
-    pub fn cost(&self) -> (f64, f64) { if self.iq { super::experts::IQ_COST } else { super::experts::COST } }
+    pub fn cost(&self) -> (f64, f64) { if self.quick() { super::experts::IQ512_COST } else if self.iq { super::experts::IQ_COST } else { super::experts::COST } }
+    /// Whether iq512.rs has kernels for all experts but the draft head's, and this processor for them.
+    pub fn quick(&self) -> bool { self.iq && self.kinds.iter().take(MOE).all(|&k| iq::quick(k as usize)) }
     /// How often each expert is used, if that is known before the first word.
     pub fn usual() -> Option<Vec<f32>> { Some(USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
-    pub fn timed(&self) -> Option<(f64, f64)> { Some(if self.iq { super::experts::IQ_TIMED } else { super::experts::TIMED }) }
+    pub fn timed(&self) -> Option<(f64, f64)> { Some(if self.quick() { super::experts::IQ512_TIMED } else if self.iq { super::experts::IQ_TIMED } else { super::experts::TIMED }) }
     /// An expert for the maths of experts.rs: its address and, in the lower bits, its kind if that is not MXFP4 throughout.
     pub fn weights(&self, id: usize) -> *const u8 { let (e, k) = (self.expert(id), self.kind(id / EXPERTS)); debug_assert!(e as usize % 4096 == 0); e.wrapping_add(if !iq::is(k) && mix::types(k) == [gguf::MXFP4; 2] { 0 } else { k }) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
     /// In how many pieces the second matrices of a layer's experts are calculated while writing.
-    pub fn pieces(&self, layer: usize) -> usize { if iq::whole(self.kind(layer)) { iq::WHOLE_PIECES } else { PIECES } }
+    pub fn pieces(&self, layer: usize) -> usize { iq::pieces(self.kind(layer)) }
 }
 
 /// Bytes of an expert of this kind.

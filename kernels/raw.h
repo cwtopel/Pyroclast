@@ -33,7 +33,7 @@ DEV u32 raw_fp4(u32 c) {
 #else
 struct Raw { IqBlock g; f32 s[2]; };
 #endif
-template <int FORM> DEV Raw raw_block(const u8* p, int c) {
+template <int FORM, bool BIAS = false> DEV Raw raw_block(const u8* p, int c) {
     Raw r;
 #ifdef MORE
     r.o[0] = r.o[1] = 0.0f;
@@ -150,10 +150,10 @@ template <int FORM> DEV Raw raw_block(const u8* p, int c) {
         r.s[1] = d * (f32)(2u * (s >> 3 & 7u) + 1u);
     }
 #ifdef MORE
-    if constexpr (FORM == 6) r.g = iq_bytes<1>(idx, sgn, (u32)p[66 + c] << 8);
-    else if constexpr (FORM < 7) r.g = iq_bytes<FORM == 5 ? 2 : 0>(idx, sgn, 0);
+    if constexpr (FORM == 6) r.g = iq_bytes<1, BIAS>(idx, sgn, (u32)p[66 + c] << 8);
+    else if constexpr (FORM < 7) r.g = iq_bytes<FORM == 5 ? 2 : 0, BIAS>(idx, sgn, 0);
 #else
-    r.g = iq_bytes<FORM == 5 ? 2 : 0>(idx, sgn, 0);
+    r.g = iq_bytes<FORM == 5 ? 2 : 0, BIAS>(idx, sgn, 0);
 #endif
     return r;
 }

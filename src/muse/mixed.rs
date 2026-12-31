@@ -5,7 +5,7 @@ use crate::qwen4::grids::{IQ1S, IQ2S, IQ2XS, IQ2XXS, IQ3S, IQ3XXS, LEVELS2, LEVE
 use crate::qwen4::kq;
 use std::arch::x86_64::*;
 
-pub const ALL: [u32; 15] = [Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_0];
+pub const ALL: [u32; 16] = [Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_0];
 /// The format the kernels are told.
 pub fn kernel_format(ty: u32) -> u32 { if ty == IQ1_S { IQ1_M } else { ty } }
 /// Bytes of A, B and C per 32 weights, and of S per 256: MIX_A .. MIX_S in kernels/mix.h.
@@ -257,7 +257,7 @@ pub fn values(ty: u32, b: &[u8]) -> Vec<f64> {
     }).collect()
 }
 /// The same for every format; those of kq.rs have their own tests there.
-pub fn weights(ty: u32, b: &[u8]) -> Vec<f64> { if matches!(ty, Q8_0 | Q4_K | Q5_K | Q6_K | IQ4_XS) { kq::values(ty, b).into_iter().map(|x| x as f64).collect() } else { values(ty, b) } }
+pub fn weights(ty: u32, b: &[u8]) -> Vec<f64> { if matches!(ty, Q4_0 | Q8_0 | Q4_K | Q5_K | Q6_K | IQ4_XS) { kq::values(ty, b).into_iter().map(|x| x as f64).collect() } else { values(ty, b) } }
 /// Bytes of 256 weights in the file.
 pub fn bytes(ty: u32) -> usize { crate::gguf::Tensor { name: String::new(), ty, dims: vec![256], file: 0, off: 0 }.bytes_of(256) }
 /// A block of the file with whatever in it, and scales as files have them. `next` gives random bits.
@@ -266,6 +266,7 @@ pub fn made_up(ty: u32, next: &mut impl FnMut() -> u32) -> Vec<u8> {
     let mut scale = |b: &mut [u8], at: usize| b[at..at + 2].copy_from_slice(&crate::gguf::f32_to_f16(1e-4 + (next() % 100) as f32 * 1e-6).to_le_bytes());
     match ty {
         Q8_0 => for i in 0..8 { scale(&mut b, i * 34); },
+        Q4_0 => for i in 0..8 { scale(&mut b, i * 18); },
         Q2_0 => for i in 0..4 { scale(&mut b, i * 18); },
         Q2_K => { scale(&mut b, 80); scale(&mut b, 82); }
         Q3_K => scale(&mut b, 108),

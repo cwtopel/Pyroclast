@@ -6,7 +6,7 @@
 
 ## Page in the browser
 
-<img src="img/page.png" width="820" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,879 and writing 433 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory">
+<img src="img/page.png" width="820" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,737 and writing about 420 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory">
 
 On this page you get models, start and stop them, change their settings, chat, and see what Pyroclast is doing. It is part of `pyroclast.exe`: nothing else has to be installed.
 
@@ -16,11 +16,11 @@ On this page you get models, start and stop them, change their settings, chat, a
 | | |
 | --- | --- |
 | **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
-| **Chat** | a chat with the running model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it |
+| **Chat** | a chat with a model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it. If none runs, the first message starts the one that is chosen below it |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
-| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC, and can be filtered by that and by bits |
+| **Get models** | a search on Hugging Face for the models and their finetunes, and a list of those that were tested. It says whether a file can run and fits your PC |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
-| **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
+| **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too, and other programs find their address here |
 
 ### Chat
 
@@ -31,31 +31,33 @@ and, if the model can see them, pictures. Word, Excel and PDF files cannot be re
 
 - **Below a message** are buttons to copy it, to have the last answer written again, and to change one of your own messages. A changed message replaces the old one and everything after it.
 - **Code** has a button to copy it.
-- **Without a model** the page offers to start one.
+- **Below the message** you choose the model and how much it thinks. The plus sign has files, the web and **Tuning**: temperature, top-p and a system prompt, which count for all chats on this browser. They can be saved together as a profile with a name, to switch between them.
 
 #### Looking things up on the internet
 
-The switch **Web** below the message lets the model open web pages, follow their links and search while it answers. It is off until you switch it on, and works with every model.
+**Web search**, behind the plus sign below the message, lets the model open web pages, follow their links and search while it answers. It is off until you switch it on, and works with every model.
 Above the answer you see each search and each page, with links to what was found. Long pages are read in parts, and one answer can look up ten things at most.
 
 - **No account and no key:** Pyroclast opens the pages itself. If the model knows a site that has the answer, it goes straight there. Only a search needs somebody's index of the web, and that is
   DuckDuckGo's. It sometimes refuses programs. Pyroclast then leaves it alone for 15 minutes and searches only Wikipedia; naming the site in your question helps.
 - **What leaves your PC:** the words of a search go to [DuckDuckGo](https://duckduckgo.com) (to Wikipedia if DuckDuckGo does not answer), and the sites that are opened see your internet address, as they would in a browser. The model picks
-  the words of a search, and they can come from your chat or your files. With Web off, the chat asks nothing on the internet.
+  the words of a search, and they can come from your chat or your files. With web search off, the chat asks nothing on the internet.
 - **It may open any public site,** but nothing on your PC or in your own network.
 - **Be careful with secrets.** A web page can try to talk a model into things, for example into opening an address that has something from your chat in it. The model is told not to, but that is no guarantee.
-  You see each address it opens. For chats with passwords or private files, leave Web off.
+  You see each address it opens. For chats with passwords or private files, leave web search off.
 - **Limits:** pages that show their text only with scripts, that want a login, or that keep programs out cannot be read, and neither can PDF files. Pages can be wrong, and so can the model about them.
 - **Other programs** that use Pyroclast's API do not get this: they bring tools of their own.
 
 ### Delete a model
 
-**Delete** on the Models page first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
+The bin beside a model first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
 model of the same family is on the PC: that one may use it. A running model is stopped first. The files do not go to the recycle bin, so this cannot be undone.
 
 ### Get models
 
-<img src="img/page-get.png" width="820" alt="The page Get models: projects with 4-bit files that fit this PC, and the files of one of them">
+The search looks on Hugging Face for the models that Pyroclast runs and for their finetunes. **Tested models** below it unfolds the versions that were tried with Pyroclast, each with a word on whom it suits.
+
+<img src="img/page-get.png" width="820" alt="The page Get models: the search, and the tested models unfolded below it">
 
 - **Filters:** by family, words in the name, bits per number, and whether a file fits your PC. The list can be ordered by downloads, likes, last change or age. Nothing is asked on the internet before your first search.
 - **"Fits this PC"** goes by the sizes that were tested. In the list of projects it is an estimate from the bits in the file names; the check before a download is exact.
@@ -67,7 +69,7 @@ model of the same family is on the PC: that one may use it. A running model is s
 ### Settings
 
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
-`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Status page, or the command line.
+`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Setup page, or the command line.
 
 ### Good to know
 
@@ -199,7 +201,9 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
-| `--lan` | off | `on`: other devices in this PC's network can use the model too, **without password or encryption**. The Status page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
+| `--temp`, `--top-p` | what suits the model | temperature and top-p for requests that name none. [More](#how-words-are-chosen) |
+| `--parts` | none | another folder in which parts of a split model may lie, for example on another drive; several as in `PATH`. The page looks in all its folders by itself |
+| `--lan` | off | `on`: other devices in this PC's network can use the model too, **without password or encryption**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
@@ -212,6 +216,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--lora-scale` | 1 | strength of `--lora`; 0 turns it off and keeps the base model |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
+| `--eyes-memory` | auto | NemoChonk and Qwen4/Flash picture readers: `ram` keeps the reader in RAM (page-locked when possible), `file` streams it from the GGUF file, `auto` keeps it in RAM and uses the file only when there is not enough free RAM (512 MiB is left free besides the reader's size). `file` uses about 3 GiB less RAM for the BF16 NemoChonk reader but reads it from the drive again when the file is not in the page cache. The picture output is the same in both modes. Muse Glimmer, DeepSeek and Gemma 4 keep their picture reader in RAM |
 
 **Which `--reserve`?** What it keeps free is never used for the chat, so the task manager always shows that much as free. With `--ctx`, or if the chat is shorter than the
 model allows, the start says where the graphics memory went. An example from an RX 7900 XT with 20 GB and Muse Glimmer in 4 bits, [measured by its owner](https://github.com/AlienTekOrigin/Pyroclast/issues/51):
@@ -327,7 +332,7 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
 
 <a id="how-words-are-chosen"></a>
-**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself.
+**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself. To change temperature and top-p for programs that send none, use the Settings page or `--temp` and `--top-p`.
 
 | Model | `temperature` | `top_p` | `min_p` | `top_k` |
 | --- | ---: | ---: | ---: | ---: |
@@ -338,7 +343,7 @@ Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, 
 | [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | 1.0 | 1.0 | off | off |
 | [Gemma 4](https://huggingface.co/google/gemma-4-31B-it) | 1.0 | 0.95 | off | 64 |
 
-**NemoChonk:** Mistral recommends `temperature` 1.0 and `top_p` 1.0. Answers get more varied that way, but the next words are harder to guess: here it wrote about 187 instead of 203 tok/s. To use these values, send them with the request.
+**NemoChonk:** Mistral recommends `temperature` 1.0 and `top_p` 1.0. Answers get more varied that way, but the next words are harder to guess: here it wrote about 187 instead of 203 tok/s. To use these values, choose them on the Settings page, or send them with the request.
 
 For Qwen without thinking the makers also name a `presence_penalty` of 1.5 against endless repetition. Pyroclast does not set it by itself, because they warn that it can mix languages and make answers slightly worse.
 

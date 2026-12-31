@@ -1,4 +1,4 @@
-// Rows of an expert in i-quants times a vector, with AVX2 on every processor, FP32 sums. The numbers of the file lie as muse/mixed.rs sorts
+// Rows of an expert in i-quants times a vector, FP32 sums: with AVX2, and four of the formats with AVX-512 (iq512.rs). The numbers of the file lie as muse/mixed.rs sorts
 // them, row after row: A with the indices into a codebook (IQ2_*: 4 bytes of them, then 4 of signs), B with the signs of IQ3_* or the upper
 // bits of IQ1's indices, C with scales, S with the f16 of 256 weights. Nothing is rounded: a weight is its entry's number times a scale, which
 // comes in after the sum over the 16 or 32 weights that share it.
@@ -9,6 +9,7 @@
 //
 // Many files have a few matrices of experts in other formats beside them: Q2_K to Q6_K, Q8_0 and IQ4_XS lie the same way here, MXFP4 as in
 // files with nothing else.
+mod col4;
 use super::experts::{self, I, L, PIECES, W_NIB, W_SCL};
 use super::{avx2, avx512};
 use crate::cpu::{sum16, wide};
@@ -19,6 +20,8 @@ use crate::qwen4::grids::{M_AT, S_AT, X3_AT, XS_AT};
 use crate::qwen4::iq;
 use std::arch::x86_64::*;
 use std::sync::OnceLock;
+#[path = "iq512.rs"]
+mod iq512;
 
 /// Weights per matrix of an expert.
 pub const N: usize = I * L;
@@ -36,19 +39,35 @@ pub fn kind(t: [u32; 2]) -> Option<usize> {
 }
 /// Whether a kind is one of these. All numbers of any.rs are below.
 pub const fn is(kind: usize) -> bool { kind & 63 >= HERE + Q8_0 as usize || kind >> 6 >= HERE + Q8_0 as usize }
-/// Whether the kernels have to read the second matrix whole; in MXFP4 they skip the columns that meet a zero.
-pub const fn whole(kind: usize) -> bool { is(kind) && kind >> 6 != MXFP4 as usize }
+/// How the second matrices of a kind lie in memory: each has a kernel (`ffn2` in kernels/nemochonk.cpp) and a size of the pieces for the processor.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Layout {
+    /// MXFP4, column after column: those that meet a zero are skipped.
+    Columns,
+    /// Row after row: read whole.
+    Rows,
+    /// IQ3_XXS and IQ3_S, four columns together as their indices are: fours that meet nothing but zeros are skipped.
+    Col4,
+}
+pub const fn layout(kind: usize) -> Layout {
+    if !is(kind) || types(kind)[1] == MXFP4 { Layout::Columns } else if col4::is(types(kind)[1]) { Layout::Col4 } else { Layout::Rows }
+}
+/// In how many pieces the processor calculates the second matrix while writing.
+pub const fn pieces(kind: usize) -> usize { if matches!(layout(kind), Layout::Rows) { WHOLE_PIECES } else { PIECES } }
 /// Whether prompts need the kernels that know more than i-quants (nemochonkm).
 pub fn more(kind: usize) -> bool { !is(kind) || types(kind).iter().any(|t| !FORMS.contains(t)) }
+/// Whether iq512.rs has kernels for both matrices, and this processor for them.
+pub fn quick(kind: usize) -> bool { is(kind) && types(kind).iter().all(|&t| iq512::knows(t)) && iq512::can() }
 pub const fn types(kind: usize) -> [u32; 2] { [of_file(kind & 63), of_file(kind >> 6)] }
 const fn of_file(n: usize) -> u32 { if n == MXFP4 as usize { MXFP4 } else { (n - HERE) as u32 } }
 fn bytes(ty: u32) -> usize { if ty == MXFP4 { W_NIB + W_SCL } else { mixed::size(ty, N) } }
 /// Where the second matrix begins, and the bytes of an expert.
 pub fn second_at(kind: usize) -> usize { bytes(types(kind)[0]) }
-pub fn used(kind: usize) -> usize { second_at(kind) + bytes(types(kind)[1]) }
+pub fn used(kind: usize) -> usize { second_at(kind) + if col4::is(types(kind)[1]) { col4::size(types(kind)[1]) } else { bytes(types(kind)[1]) } }
 /// The thirds `t` of matrix `which` of an expert as the file has it, to their place; `file` begins with the first of them, `to` is the whole matrix.
 pub unsafe fn pack(which: usize, ty: u32, file: &[u8], to: *mut u8, t: std::ops::Range<usize>) {
-    if ty != MXFP4 { mixed::words(ty, file, t.start * L / 3, L, I, to) } // block after block, however long the rows are
+    if which == 1 && col4::is(ty) { col4::pack(ty, file, to, t); }
+    else if ty != MXFP4 { mixed::words(ty, file, t.start * L / 3, L, I, to) } // block after block, however long the rows are
     else if which == 0 { super::model::pack1(file, to, t.start * W_SCL / 3..t.end * W_SCL / 3) } else { experts::pack2(file.as_ptr(), to, t.start * PIECES / 3..t.end * PIECES / 3) }
 }
 /// The format of one of the two, where it begins, and what `few` and `many` need.
@@ -65,10 +84,11 @@ pub unsafe fn first(e: *const u8, kind: usize, x: &[*const f32], r0: usize, r1: 
 /// Pieces of a second matrix that is read whole, 32 rows each. It takes as long as the first, and often a layer misses one or two experts alone: with
 /// as few pieces as in MXFP4 most threads had nothing to do at the end.
 pub const WHOLE_PIECES: usize = L / 32;
-/// Piece `q` of the second one: of `WHOLE_PIECES`, or in MXFP4 of `PIECES`.
+/// Piece `q` of the second one, of `pieces`.
 pub unsafe fn second(e: *const u8, kind: usize, mid: &[*const f32], q: usize, out: &[*mut f32]) {
     let (ty, m) = part(e, kind, 1);
     if ty == MXFP4 { for (x, o) in mid.iter().zip(out) { experts::layer2(m.wrapping_sub(W_NIB + W_SCL), *x, q, *o); } return; }
+    if col4::is(ty) { return col4::piece(ty, m, mid, q, out); }
     debug_assert!(q < WHOLE_PIECES);
     let to: Vec<*mut f32> = out.iter().map(|o| o.add(q * L / WHOLE_PIECES)).collect();
     few(ty, Matrix::new(ty, m, N), I, q * L / WHOLE_PIECES, (q + 1) * L / WHOLE_PIECES, mid, &to);
@@ -79,17 +99,25 @@ pub unsafe fn expert(e: *const u8, kind: usize, lat: &[*const f32], out: &[*mut 
     let base = tmp.as_mut_ptr();
     let mid: Vec<*mut f32> = (0..lat.len()).map(|t| base.add(t * I)).collect();
     let [(t1, w1), (t2, w2)] = [part(e, kind, 0), part(e, kind, 1)];
-    if t1 != MXFP4 { many(t1, Matrix::new(t1, w1, N), L, 0, I, lat, &mid); }
+    if t1 != MXFP4 {
+        if lat.len() <= 4 { few(t1, Matrix::new(t1, w1, N), L, 0, I, lat, &mid); }
+        else { many(t1, Matrix::new(t1, w1, N), L, 0, I, lat, &mid); }
+    }
     else if wide() { avx512::gemm::<24>(w1, w1.add(W_NIB), lat, I, &mid) } else { avx2::gemm::<24>(w1, w1.add(W_NIB), lat, I, &mid) }
     for m in &mid { activate(*m, I); }
+    let mids: Vec<*const f32> = mid.iter().map(|&m| m as _).collect();
     if t2 == MXFP4 { for q in 0..PIECES { for (m, o) in mid.iter().zip(out) { experts::layer2(w2.wrapping_sub(W_NIB + W_SCL), *m, q, *o); } } return; }
-    many(t2, Matrix::new(t2, w2, N), I, 0, L, &mid.iter().map(|&m| m as _).collect::<Vec<*const f32>>(), out);
+    if col4::is(t2) { return col4::whole(t2, w2, &mids, out); }
+    many(t2, Matrix::new(t2, w2, N), I, 0, L, &mids, out);
 }
 
 /// `four`: entries for 4 weights, IQ3_S's 512, then IQ3_XXS's 256. `eight`: for 8 weights, IQ2_XXS's 256, then IQ2_XS's 512. As bytes, so that
 /// they fit into the first-level cache: `small`, IQ2_S's 1024, and `one`, IQ1's 4096, which have their signs.
 #[repr(C, align(64))]
-struct Tables { four: [[f32; 4]; 768], eight: [[f32; 8]; 768], small: [u64; 1024], one: [u64; 4096] }
+struct Tables {
+    four: [[f32; 4]; 768], eight: [[f32; 8]; 768], small: [u64; 1024], one: [u64; 4096],
+    four_col_s: [[f32; 512]; 4], four_col_x: [[f32; 256]; 4],
+}
 fn tables() -> &'static Tables {
     static T: OnceLock<Box<Tables>> = OnceLock::new();
     T.get_or_init(|| {
@@ -99,6 +127,8 @@ fn tables() -> &'static Tables {
             eight: std::array::from_fn(|e| std::array::from_fn(|i| (g.eight[e] >> (8 * i)) as u8 as f32)),
             small: std::array::from_fn(|e| g.eight[S_AT + e]),
             one: std::array::from_fn(|e| g.eight[M_AT + e]),
+            four_col_s: std::array::from_fn(|k| std::array::from_fn(|e| (g.four[e] >> (8 * k)) as u8 as f32)),
+            four_col_x: std::array::from_fn(|k| std::array::from_fn(|e| (g.four[X3_AT + e] >> (8 * k)) as u8 as f32)),
         })
     })
 }
@@ -305,8 +335,12 @@ unsafe fn rows<const TY: u32, const T: usize>(m: Matrix, kb: usize, r0: usize, r
     for r in 0..r1 - r0 {
         let mut a = [[_mm256_setzero_ps(); 2]; T];
         for b in 0..kb {
-            for d in [512, 576] { _mm_prefetch::<_MM_HINT_T0>(m.a.wrapping_add(at * if TY == IQ1_M { 32 } else { 64 } + d) as _); }
-            if const { fours(TY) } { _mm_prefetch::<_MM_HINT_T0>(m.b.wrapping_add(at * 32 + 256) as _); }
+            let ab = if TY == IQ1_M { 32 } else { 64 };
+            _mm_prefetch::<_MM_HINT_T1>(m.a.wrapping_add(at * ab + 1024) as _);
+            _mm_prefetch::<_MM_HINT_T1>(m.a.wrapping_add(at * ab + 1088) as _);
+            if const { fours(TY) } { _mm_prefetch::<_MM_HINT_T1>(m.b.wrapping_add(at * 32 + 512) as _); }
+            if TY == IQ3_S { _mm_prefetch::<_MM_HINT_T1>(m.c.wrapping_add(at * 16 + 256) as _); }
+            _mm_prefetch::<_MM_HINT_T1>(m.s.wrapping_add(at * 2 + 32) as _);
             open::<TY>(m, at, &mut o);
             keep(&mut o);
             at += 1;
@@ -372,13 +406,75 @@ macro_rules! by_type { ($ty:expr, $f:ident $(, $t:literal)? ( $($a:expr),* )) =>
     IQ3_XXS => $f::<IQ3_XXS $(, $t)?>($($a),*), IQ3_S => $f::<IQ3_S $(, $t)?>($($a),*),
     Q2_K => $f::<Q2_K $(, $t)?>($($a),*), Q3_K => $f::<Q3_K $(, $t)?>($($a),*), Q4_K => $f::<Q4_K $(, $t)?>($($a),*), Q5_K => $f::<Q5_K $(, $t)?>($($a),*), Q6_K => $f::<Q6_K $(, $t)?>($($a),*),
     Q8_0 => $f::<Q8_0 $(, $t)?>($($a),*), IQ4_XS => $f::<IQ4_XS $(, $t)?>($($a),*), _ => unreachable!("type {} is not read here", $ty) } } }
+/// R rows of 256 unpacked weights at `w` times T vectors at x + `col`, added to sums[token][row], AVX-512.
+#[inline]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn meet512<const R: usize, const T: usize>(w: *const f32, x: *const *const f32, col: usize, sums: *mut __m512, stride: usize) {
+    let mut a: [[__m512; R]; T] = std::array::from_fn(|t| std::array::from_fn(|r| _mm512_load_ps(sums.add(t * stride + r) as _)));
+    let xs: [*const f32; T] = std::array::from_fn(|t| (*x.add(t)).add(col));
+    for k in (0..256).step_by(16) {
+        let v: [__m512; R] = std::array::from_fn(|r| _mm512_load_ps(w.add(r * 256 + k)));
+        for t in 0..T { let q = _mm512_loadu_ps(xs[t].add(k)); for r in 0..R { a[t][r] = _mm512_fmadd_ps(v[r], q, a[t][r]); } }
+    }
+    for t in 0..T { for r in 0..R { _mm512_store_ps(sums.add(t * stride + r) as _, a[t][r]); } }
+}
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,f16c")]
+unsafe fn gemm512<const TY: u32>(m: Matrix, kb: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+    const Q: usize = 6;
+    #[repr(align(64))]
+    struct Piece([f32; Q * 256]);
+    let (t, mut o, mut piece) = (tables(), EMPTY, Piece([0.0; Q * 256]));
+    let (w, n) = (piece.0.as_mut_ptr(), x.len());
+    thread_local! { static SUMS512: std::cell::RefCell<Vec<__m512>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    SUMS512.with(|cell| {
+        let mut sums = cell.borrow_mut();
+        sums.resize(n * Q, _mm512_setzero_ps());
+        for q in (r0..r1).step_by(Q) {
+            let have = Q.min(r1 - q);
+            sums[..n * Q].fill(_mm512_setzero_ps());
+            for b in 0..kb {
+                if const { plain(TY) } {
+                    for r in 0..have { for l in 0..8 { for (i, v) in weights::<TY>(m, ((q + r) * kb + b) * 8 + l).into_iter().enumerate() { _mm256_store_ps(w.add(r * 256 + l * 32 + i * 8), v); } } }
+                } else {
+                    for r in 0..have {
+                        open::<TY>(m, (q + r) * kb + b, &mut o);
+                        keep(&mut o);
+                        for c in 0..8 {
+                            let s0 = _mm256_broadcast_ss(o.sc.get_unchecked(c * 2));
+                            let s1 = if const { two(TY) } { _mm256_broadcast_ss(o.sc.get_unchecked(c * 2 + 1)) } else { s0 };
+                            for (l, v) in block::<TY>(&o, t, c).into_iter().enumerate() {
+                                _mm256_store_ps(w.add(r * 256 + c * 32 + l * 8), _mm256_mul_ps(v, if l < 2 { s0 } else { s1 }));
+                            }
+                        }
+                    }
+                }
+                let s = sums.as_mut_ptr();
+                if have == Q {
+                    for i in (0..n / 4 * 4).step_by(4) { meet512::<6, 4>(w, x.as_ptr().add(i), b * 256, s.add(i * Q), Q); }
+                    for i in n / 4 * 4..n { meet512::<6, 1>(w, x.as_ptr().add(i), b * 256, s.add(i * Q), Q); }
+                } else {
+                    for part in 0..have.div_ceil(3) {
+                        let (w, s) = (w.add(part * 3 * 256), s.add(part * 3));
+                        for i in (0..n / 4 * 4).step_by(4) { meet512::<3, 4>(w, x.as_ptr().add(i), b * 256, s.add(i * Q), Q); }
+                        for i in n / 4 * 4..n { meet512::<3, 1>(w, x.as_ptr().add(i), b * 256, s.add(i * Q), Q); }
+                    }
+                }
+            }
+            for (i, y) in y.iter().enumerate() { for r in 0..have { *y.add(q - r0 + r) = _mm512_reduce_add_ps(sums[i * Q + r]); } }
+        }
+    });
+}
 /// Rows of a matrix of type `ty` (IQ1_S counts as IQ1_M) with `k` columns times each x, a few tokens at a time. A token's bits do not depend on the others.
 pub unsafe fn few(ty: u32, m: Matrix, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+    if iq512::knows(ty) && iq512::can() { return iq512::few(ty, m, k, r0, r1, x, y); }
     for (x, y) in x.chunks(4).zip(y.chunks(4)) {
         match x.len() { 1 => by_type!(ty, rows, 1(m, k / 256, r0, r1, x, y)), 2 => by_type!(ty, rows, 2(m, k / 256, r0, r1, x, y)), 3 => by_type!(ty, rows, 3(m, k / 256, r0, r1, x, y)), _ => by_type!(ty, rows, 4(m, k / 256, r0, r1, x, y)) }
     }
 }
-pub unsafe fn many(ty: u32, m: Matrix, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) { by_type!(ty, gemm(m, k / 256, r0, r1, x, y)) }
+pub unsafe fn many(ty: u32, m: Matrix, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+    if x.len() <= 6 && iq512::knows(ty) && iq512::can() { return iq512::few(ty, m, k, r0, r1, x, y); } // with more, reading the weights once pays
+    if wide() { by_type!(ty, gemm512(m, k / 256, r0, r1, x, y)) } else { by_type!(ty, gemm(m, k / 256, r0, r1, x, y)) }
+}
 
 /// A random matrix as a file has it, and its weights: for tests.
 pub fn made_up(ty: u32, next: &mut impl FnMut() -> u32) -> (Vec<u8>, Vec<f64>) {
@@ -430,7 +526,7 @@ pub mod tests {
                 let (mp, op): (Vec<_>, Vec<_>) = (m.iter_mut().map(|m| m.as_mut_ptr()).collect(), o.iter_mut().map(|o| o.as_mut_ptr()).collect());
                 for q in 0..16 { first(e, k, &from[ts.clone()], q * I / 16, (q + 1) * I / 16, &mp); }
                 let mp: Vec<_> = mp.iter().map(|&m| m as *const f32).collect();
-                for q in 0..if whole(k) { WHOLE_PIECES } else { PIECES } { second(e, k, &mp, q, &op); }
+                for q in 0..pieces(k) { second(e, k, &mp, q, &op); }
                 o
             };
             let (all, one) = (run(0..8), run(2..3));
@@ -469,6 +565,45 @@ pub mod tests {
             for r in 0..L { assert!(top > 1e-3 && (want[r] - out[t][r] as f64).abs() < top * 4e-6, "t {t}, r {r}: {} instead of {}", out[t][r], want[r]); }
         }
     }
+    /// AVX-512 against AVX2 and the exact sums, for every number of tokens at once, wide and narrow rows, and inputs of all sizes. The number of tokens
+    /// and the rows calculated at once do not change a bit.
+    #[test] fn avx512_and_avx2_against_the_exact_sums() {
+        if !iq512::can() { return; }
+        let mut next = dice(9);
+        for ty in FORMS.into_iter().filter(|t| iq512::knows(*t)) { let mut worst = [0f64; 2]; for kb in [3usize, 16] {
+            let n = 24;
+            let file: Vec<u8> = (0..n * kb).flat_map(|_| mixed::made_up(ty, &mut next)).collect();
+            let w: Vec<f64> = file.chunks_exact(mixed::bytes(ty)).flat_map(|b| mixed::weights(ty, b)).collect();
+            let mut b = vec![0u8; mixed::size(ty, n * kb * 256) + 4096];
+            let to = mixed::places(ty, n * kb * 256);
+            for (i, f) in file.chunks_exact(mixed::bytes(ty)).enumerate() { unsafe { mixed::store(ty, &mixed::read(ty, f), std::array::from_fn(|j| b.as_mut_ptr().add(to[j])), i, |c| i * 8 + c) }; }
+            let m = unsafe { Matrix::new(ty, b.as_ptr(), n * kb * 256) };
+            let xs: Vec<Vec<f32>> = (0..7).map(|t| (0..kb * 256).map(|_| { let v = next(); if t % 2 == 1 && v % 100 < 85 { 0.0 } else { ((v / 100 % 20001) as f32 / 1000.0 - 10.0) * [1.0, 1e-3, 1e4][(v / 7 % 3) as usize * (t % 3) / 2] } }).collect()).collect();
+            let run = |wide: bool, ts: std::ops::Range<usize>, r0: usize, r1: usize| {
+                let mut y = vec![vec![0f32; r1 - r0]; ts.len()];
+                let (x, to): (Vec<_>, Vec<_>) = xs[ts].iter().zip(&mut y).map(|(x, y)| (x.as_ptr(), y.as_mut_ptr())).unzip();
+                unsafe { if wide { iq512::few(ty, m, kb * 256, r0, r1, &x, &to) } else {
+                    for (x, y) in x.chunks(4).zip(to.chunks(4)) { match x.len() { 1 => by_type!(ty, rows, 1(m, kb, r0, r1, x, y)), 2 => by_type!(ty, rows, 2(m, kb, r0, r1, x, y)), 3 => by_type!(ty, rows, 3(m, kb, r0, r1, x, y)), _ => by_type!(ty, rows, 4(m, kb, r0, r1, x, y)) } }
+                } }
+                y
+            };
+            let (all, old) = (run(true, 0..7, 0, n), run(false, 0..7, 0, n));
+            for t in 0..7 {
+                let term = |r: usize| (0..kb * 256).map(move |c| (r, c));
+                let want: Vec<f64> = (0..n).map(|r| term(r).map(|(r, c)| w[r * kb * 256 + c] * xs[t][c] as f64).sum()).collect();
+                let size: Vec<f64> = (0..n).map(|r| term(r).map(|(r, c)| (w[r * kb * 256 + c] * xs[t][c] as f64).powi(2)).sum::<f64>().sqrt()).collect();
+                for r in 0..n { for (i, got) in [&all, &old].into_iter().enumerate() {
+                    let off = (got[t][r] as f64 - want[r]).abs() / size[r];
+                    worst[i] = worst[i].max(off);
+                    assert!(size[r] > 0.0 && off < 4e-6, "type {ty}, {kb} blocks per row, token {t}, row {r}: {} instead of {}", got[t][r], want[r]);
+                } }
+                for (r0, r1) in [(0, n), (5, 6), (7, 20)] { for n in 1..=4.min(7 - t) {
+                    let some = run(true, t..t + n, r0, r1);
+                    assert!((0..n).all(|i| some[i].iter().zip(&all[t + i][r0..r1]).all(|(a, b)| a.to_bits() == b.to_bits())), "type {ty}, {kb} blocks per row, tokens {t}..{}, rows {r0}..{r1}: other bits", t + n);
+                } }
+            }
+        } println!("type {ty}: at most {:.1e} off with AVX-512, {:.1e} with AVX2", worst[0], worst[1]); }
+    }
     /// Second matrices with as many zeros at the input as the model has, or none, or nothing else: the sums, and that a token's bits are its own.
     #[test] fn second_matrices() {
         let mut next = dice(6);
@@ -480,7 +615,7 @@ pub mod tests {
             let run = |ts: std::ops::Range<usize>| {
                 let mut o = vec![vec![7f32; L]; ts.len()];
                 let (x, y): (Vec<_>, Vec<_>) = (xs[ts].iter().map(|x| x.as_ptr()).collect(), o.iter_mut().map(|o| o.as_mut_ptr()).collect());
-                for q in 0..WHOLE_PIECES { unsafe { second(b.as_ptr(), k, &x, q, &y) }; }
+                for q in 0..pieces(k) { unsafe { second(b.as_ptr(), k, &x, q, &y) }; }
                 o
             };
             let all = run(0..8);
@@ -530,6 +665,7 @@ pub mod tests {
                         while did[i].load(Acquire) < parts as u32 { std::hint::spin_loop(); }
                         let (x, to) = ([mid.as_ptr()], (op as *mut f32).add(i * L));
                         if own { return experts::layer2(e[i] as _, x[0], q, to); }
+                        if layout(k) == Layout::Col4 { return second(e[i] as _, k, &x, q, &[to]); }
                         let (ty, m) = part(e[i] as _, k, 1);
                         few(ty, Matrix::new(ty, m, N), I, q * rows, (q + 1) * rows, &x, &[to.add(q * rows)]);
                     }
@@ -537,7 +673,7 @@ pub mod tests {
                 t.elapsed().as_secs_f64() * 1e6 / n as f64
             };
             for n in 1..4 { for rows in [128, 64, 32] {
-                if own && rows != experts::ROWS { continue; }
+                if (own || layout(k) == Layout::Col4) && rows != experts::ROWS { continue; }
                 let ways = [1, 2, 3];
                 let mut us = ways.map(|_| vec![]);
                 for _ in 0..300 { for (w, us) in ways.iter().zip(&mut us) { us.push(run(*w, n, rows)); } }

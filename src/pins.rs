@@ -6,6 +6,7 @@
 // changes nothing. PYROCLAST_LOCK, a number of GiB, comes before all this.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -17,6 +18,8 @@ pub static LOCKED: AtomicUsize = AtomicUsize::new(0);
 static MUST: AtomicUsize = AtomicUsize::new(0);
 /// A start that locks much is under way, or the first calculation after it.
 static STARTING: AtomicBool = AtomicBool::new(false);
+/// The model is ready. A later lock, such as the picture reader, is not a start (issue 162).
+static READY: AtomicBool = AtomicBool::new(false);
 /// This PC gets less than it could have.
 pub static LESS: AtomicBool = AtomicBool::new(false);
 
@@ -42,6 +45,10 @@ impl Note {
     fn failed(&mut self, g: f64) { self.most = Some(self.most.map_or(f64::INFINITY, |m| m).min(g * 0.75)); self.trying = None; }
     /// What an unfinished start means, if the PC was switched on at `booted`.
     fn learn(&mut self, booted: u64) { if let Some((g, at)) = self.trying.take() { if at < booted { self.failed(g); } } }
+    /// Writes that a start with `g` GiB is under way; after `ready`, the lock is not a start.
+    fn starting(&mut self, g: f64, at: u64, ready: bool) -> bool {
+        if !ready && g >= MUCH as f64 / GIB { self.trying = Some((g, at)); true } else { false }
+    }
 }
 
 fn file() -> Option<PathBuf> { Some(std::env::current_exe().ok()?.with_file_name("page-lock.txt")) }
@@ -72,7 +79,7 @@ pub fn allow(parts: usize, each: usize) -> usize {
         _ => parts,
     };
     let all = had + parts * each;
-    if all >= MUCH { n.trying = Some((all as f64 / GIB, now())); STARTING.store(true, SeqCst); }
+    if n.starting(all as f64 / GIB, now(), READY.load(Relaxed)) { STARTING.store(true, SeqCst); }
     if n != old { write(&n); }
     parts
 }
@@ -82,17 +89,29 @@ pub fn pretend() {
 }
 /// The driver has given up. If that was at a start with much locked RAM: GiB it had, and GiB the next start gets, or None if no less is possible.
 pub fn gave_up() -> Option<(f64, Option<f64>)> {
-    if !STARTING.swap(false, SeqCst) { return None; }
-    let mut n = read();
-    let had = LOCKED.load(Relaxed) as f64 / GIB;
-    n.failed(had);
-    write(&n);
-    n.most.map(|m| (had, next(had, m, MUST.load(Relaxed) as f64 / GIB)))
+    static TOLD: Told = Told(Mutex::new(None));
+    TOLD.once(&STARTING, || {
+        let mut n = read();
+        let had = LOCKED.load(Relaxed) as f64 / GIB;
+        n.failed(had);
+        write(&n);
+        n.most.map(|m| (had, next(had, m, MUST.load(Relaxed) as f64 / GIB)))
+    })
+}
+/// All loader threads meet the error at once, and the first panic ends the program. So the others wait here until the note is on the drive, and
+/// say the same.
+struct Told(Mutex<Option<(f64, Option<f64>)>>);
+impl Told {
+    fn once(&self, starting: &AtomicBool, note: impl FnOnce() -> Option<(f64, Option<f64>)>) -> Option<(f64, Option<f64>)> {
+        let mut told = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if starting.swap(false, SeqCst) { *told = note(); }
+        *told
+    }
 }
 /// What a start gets after one with `had` GiB failed, if `must` GiB of them were not for experts: `most`, but not less than those.
 fn next(had: f64, most: f64, must: f64) -> Option<f64> { if had - must < 0.05 { None } else { Some(most.max(must)) } }
 /// The model is ready. From here on closing the program or the PC says nothing, but the driver can still give up at the first calculation.
-pub fn ready() { if STARTING.load(SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
+pub fn ready() { READY.store(true, SeqCst); if STARTING.load(SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
 /// The GPU has calculated with all of it: whatever goes wrong later has another cause.
 #[inline] pub fn proved() { if STARTING.load(Relaxed) { STARTING.store(false, SeqCst); } }
 
@@ -126,5 +145,24 @@ mod tests {
     #[test] fn notes_are_read_as_written() {
         for n in [Note::default(), Note { most: Some(21.75), trying: None }, Note { most: None, trying: Some((29.25, 1_798_000_000)) }, Note { most: Some(0.0), trying: Some((8.0, 5)) }] { assert_eq!(Note::parse(&n.text()), n); }
         assert_eq!(Note::parse("most x\nmost\ntrying 5\n\u{0}\nmost -3"), Note::default());
+    }
+    #[test] fn no_thread_goes_on_before_the_note_is_written() {
+        let (told, starting, written) = (Told(Mutex::new(None)), AtomicBool::new(true), AtomicUsize::new(0));
+        std::thread::scope(|s| for _ in 0..16 {
+            s.spawn(|| {
+                let r = told.once(&starting, || { std::thread::sleep(std::time::Duration::from_millis(30)); written.fetch_add(1, SeqCst); Some((72.7, Some(54.5))) });
+                assert_eq!((r, written.load(SeqCst)), (Some((72.7, Some(54.5))), 1));
+            });
+        });
+        assert_eq!(Told(Mutex::new(None)).once(&AtomicBool::new(false), || unreachable!()), None); // not at a start
+    }
+    #[test] fn a_lock_after_ready_is_not_a_start() {
+        let mut n = Note { most: Some(23.43), trying: None };
+        assert!(!n.starting(23.37, 1000, true));
+        assert_eq!(n, Note { most: Some(23.43), trying: None });
+        assert!(n.starting(23.37, 1000, false));
+        assert_eq!(n.trying, Some((23.37, 1000)));
+        assert!(!n.starting(7.0, 1000, false));
+        assert_eq!(n.trying, Some((23.37, 1000)));
     }
 }

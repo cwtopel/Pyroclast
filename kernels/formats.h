@@ -28,22 +28,26 @@ struct FormatMat { const u8* w; i32 rows, fmt; };             // rows in memory,
 
 // Addresses: what all lanes of a wave share goes into the scalar base, a lane adds 32 bits of its own. The memory instructions take both,
 // so that a step costs no vector instruction for addresses.
-template <class T> DEV T mix_at(const u8* base, u32 lane) { return *(const T*)(base + (u64)lane); }
+template <class T, bool NTW = false> DEV T mix_at(const u8* base, u32 lane) {
+    const T* p = (const T*)(base + (u64)lane);
+    if constexpr (NTW && sizeof(T) >= 4) return __builtin_nontemporal_load(p);
+    else return *p;
+}
 DEV int same(int v) { return (int)__builtin_amdgcn_readfirstlane((u32)v); }   // for the compiler: the same in the whole wave
 // A block as it lies in memory. `b`: number of the wave's first block in the tiles, `sup`: that of its 256 weights, `n`: weights of the
 // matrix; a lane's row is `r` further.
 struct MixRaw { u32 a[8], b[2], c, s; };
 // HALF: only the weights 16 h + 8 half .. + 7 are wanted; of formats with whole bytes for them no others are fetched then.
-template <int F, bool HALF> DEV void mix_load(MixRaw& o, const u8* w, i64 n, i64 b, i64 sup, u32 r, int half) {
+template <int F, bool HALF, bool NTW = false> DEV void mix_load(MixRaw& o, const u8* w, i64 n, i64 b, i64 sup, u32 r, int half) {
     constexpr int A = MIX_A<F>, B = MIX_B<F>, C = MIX_C<F>, S = MIX_S<F>;
     n >>= 5;
     const u8 *pa = w + b * A, *pb = w + n * A + b * B, *pc = w + n * (A + B) + b * C, *ps = w + n * (A + B + C) + sup * S;
-    if constexpr (HALF && A >= 16) { const u32x2 v = mix_at<u32x2>(pa, r * A + half * 8); o.a[0] = v.x; o.a[1] = v.y; }
-    if constexpr (HALF && A == 32) { const u32x2 v = mix_at<u32x2>(pa + 16, r * A + half * 8); o.a[2] = v.x; o.a[3] = v.y; }
-    if constexpr (!HALF && A >= 16) { const u32x4 v = mix_at<u32x4>(pa, r * A); o.a[0] = v.x; o.a[1] = v.y; o.a[2] = v.z; o.a[3] = v.w; }
-    if constexpr (!HALF && A == 32) { const u32x4 v = mix_at<u32x4>(pa + 16, r * A); o.a[4] = v.x; o.a[5] = v.y; o.a[6] = v.z; o.a[7] = v.w; }
-    if constexpr (A == 8) { const u32x2 v = mix_at<u32x2>(pa, r * A); o.a[0] = v.x; o.a[1] = v.y; }
-    if constexpr (A == 4) o.a[0] = mix_at<u32>(pa, r * A);
+    if constexpr (HALF && A >= 16) { const u32x2 v = mix_at<u32x2, NTW>(pa, r * A + half * 8); o.a[0] = v.x; o.a[1] = v.y; }
+    if constexpr (HALF && A == 32) { const u32x2 v = mix_at<u32x2, NTW>(pa + 16, r * A + half * 8); o.a[2] = v.x; o.a[3] = v.y; }
+    if constexpr (!HALF && A >= 16) { const u32x4 v = mix_at<u32x4, NTW>(pa, r * A); o.a[0] = v.x; o.a[1] = v.y; o.a[2] = v.z; o.a[3] = v.w; }
+    if constexpr (!HALF && A == 32) { const u32x4 v = mix_at<u32x4, NTW>(pa + 16, r * A); o.a[4] = v.x; o.a[5] = v.y; o.a[6] = v.z; o.a[7] = v.w; }
+    if constexpr (A == 8) { const u32x2 v = mix_at<u32x2, NTW>(pa, r * A); o.a[0] = v.x; o.a[1] = v.y; }
+    if constexpr (A == 4) o.a[0] = mix_at<u32, NTW>(pa, r * A);
     if constexpr (B == 8) { const u32x2 v = mix_at<u32x2>(pb, r * B); o.b[0] = v.x; o.b[1] = v.y; }
     if constexpr (B == 4) o.b[0] = mix_at<u32>(pb, r * B);
     if constexpr (B == 2) o.b[0] = mix_at<u16>(pb, r * B);
@@ -145,11 +149,9 @@ template <int F> struct FarBook { template <class T> __attribute__((device, alwa
 template <int F> struct Mix { static constexpr int FMT = F; };
 template <class Do> DEV void with_format(int fmt, Do f) {
     switch (fmt) {
-#ifdef MIX_FEW                                             // the formats of draft models
         case F_Q40: f(Mix<F_Q40>()); break;
         case F_Q8: f(Mix<F_Q8>()); break;
-#else
-        case F_Q8: f(Mix<F_Q8>()); break;
+#ifndef MIX_FEW                                            // draft models only use Q4_0 and Q8_0
         case F_Q2K: f(Mix<F_Q2K>()); break;
         case F_Q3K: f(Mix<F_Q3K>()); break;
         case F_Q4K: f(Mix<F_Q4K>()); break;

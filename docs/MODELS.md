@@ -22,7 +22,7 @@ One model runs at a time. Every model needs its own GPU code, so other models do
 | **Qwen3.8-Flash-Next** | 262,144 tokens | 151,045 | 96 GB of RAM, a 24 GB graphics card and an SSD | `--model flash-next` |
 | **DeepSeek V4.1 Flash, 2-bit** | 1,048,576 tokens | 553,455 | 96 GB of RAM, a 24 GB graphics card and a fast SSD with 242 GiB of room | `--model deepseek` |
 | **Gemma 4 26B-A4B, 4-bit** | 262,144 tokens | 32,000 | a 24 GB graphics card | `--model gemma-26b-qat` |
-| **Gemma 4 31B, 4-bit** | 35,840 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model gemma-31b` |
+| **Gemma 4 31B, 4-bit** | 35,840 tokens on a 24 GB card | 32,000 | a 24 GB graphics card | `--model gemma-31b-qat` |
 
 How fast each one is: [benchmarks](BENCHMARKS.md). Quantization (4-bit, 8-bit) stores a model's numbers in fewer bits so that it fits into memory.
 **Which Qwen4?** The 4-bit file is faster and needs less RAM, the 8-bit file is closer to the original model. The 3-bit file is for cards with 12 or 16 GB:
@@ -45,7 +45,7 @@ AI\
    ├─ Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF\     Flash-Next, 107 GiB with its draft head and picture reader
    ├─ DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF\     DeepSeek, 241 GiB with its word table, draft model and picture reader
    ├─ gemma-4-26B-A4B-it-qat-GGUF\     Gemma 4 26B-A4B, 14.6 GiB with its draft model and picture reader
-   ├─ gemma-4-31B-it-GGUF\     Gemma 4 31B, 17.8 GiB with its draft model and picture reader
+   ├─ gemma-4-31B-it-qat-GGUF\ Gemma 4 31B, 17.5 GiB with its draft model and picture reader
    ├─ Qwen4-35B-A3B-Unbound-GGUF\     Qwen4 Unbound, 33.9 GiB with its word table and picture reader
    └─ Qwen4-35B-A3B-GGUF\     its picture reader, 0.8 GiB (optional, for pictures), and one or both of:
       ├─ UD-Q4_K_XL\          Qwen4 in 4 bits, 33.7 GiB (its draft head is inside)
@@ -488,7 +488,7 @@ can hold; the makers of such files choose one of them by themselves. Name the fi
 | **Does not work** | experts in 16 bits |
 
 - **Memory:** files up to about 105 GiB should fit like UD-Q4_K_XL on a PC with 96 GB of RAM. Of larger ones, the rarest experts stay on the SSD, which is slower.
-- **Small files save little RAM here:** matrices in IQ1 and IQ2 are kept with 4 bits per number.
+- **Small files:** experts in IQ2_S, as in Unsloth's UD-IQ3_XXS, take as much memory as in the file: [2.0 instead of 2.8 MB each](bench-results/2026-12-30-flash-next-iq2s/README.md). Matrices in IQ1, IQ2_XXS and IQ2_XS are still kept with 4 bits per number and save little RAM.
 - **Draft head and picture reader:** those of the original fit. The page downloads them too if the file has none.
 
 ## DeepSeek V4.1 Flash
@@ -549,17 +549,17 @@ $to = "models\gemma-4-26B-A4B-it-qat-GGUF"
 hf download unsloth/gemma-4-26B-A4B-it-qat-GGUF gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf mtp-gemma-4-26B-A4B-it.gguf mmproj-BF16.gguf --local-dir $to
 ```
 
-**31B** in 4 bits:
+**31B** in 4 bits (QAT, `Q4_0`):
 
 ```powershell
-$to = "models\gemma-4-31B-it-GGUF"
-hf download unsloth/gemma-4-31B-it-GGUF gemma-4-31B-it-Q4_K_S.gguf mtp-gemma-4-31B-it.gguf mmproj-BF16.gguf --local-dir $to
+$to = "models\gemma-4-31B-it-qat-GGUF"
+hf download unsloth/gemma-4-31B-it-qat-GGUF gemma-4-31B-it-qat-UD-Q4_K_XL.gguf mtp-gemma-4-31B-it.gguf mmproj-BF16.gguf --local-dir $to
 ```
 
 | | 26B-A4B | 31B |
 | --- | --- | --- |
-| **Name** | `--model gemma-26b-qat` | `--model gemma-31b` |
-| **On disk** | 13.3 GiB, draft model 0.2 GiB, picture reader 1.1 GiB | 16.2 GiB, draft model 0.5 GiB, picture reader 1.1 GiB |
+| **Name** | `--model gemma-26b-qat` | `--model gemma-31b-qat` |
+| **On disk** | 13.3 GiB, draft model 0.2 GiB, picture reader 1.1 GiB | 16.1 GiB, draft model 0.3 GiB, picture reader 1.1 GiB |
 | **Type** | Mixture of experts: 30 layers with 128 experts each, 3,840 in total. Each token uses 8 per layer | Dense: 60 layers, every token uses all 31 billion parameters |
 | **Looks back** | 25 layers at the last 1,024 tokens, 5 at the whole chat | 50 layers at the last 1,024 tokens, 10 at the whole chat |
 | **Longest chat with 24 GB** | 262,144 tokens | 35,840 tokens, more with `--kv int8` |
@@ -572,7 +572,7 @@ hf download unsloth/gemma-4-31B-it-GGUF gemma-4-31B-it-Q4_K_S.gguf mtp-gemma-4-3
 - **Pictures:** Gemma looks at a picture with 280 tokens. For small print, set **Closeness of pictures** in the settings, or `--picture-tokens`, to 560 or 1120.
 - **`--kv`:** `int8` stays close to the default (mean KL divergence 0.0003 to 0.007 with the 26B-A4B). `q4_0` noticeably changes its answers (up to 0.13).
 - **Finetunes** in the common GGUF formats are recognised by the page. ppkrol ran two, one of each size; here only the files above were run.
-- **Also offered on the page:** the ordinary 4-bit file of the 26B-A4B (`gemma-26b`) and one in 8 bits (`gemma-26b-8bit`). Neither has been run here yet.
+- **Also offered on the page:** the ordinary 4-bit files (`gemma-26b`, `gemma-31b`) and an 8-bit 26B-A4B (`gemma-26b-8bit`).
 
 Support for Gemma 4 was begun by [ppkrol](https://github.com/ppkrol) (#150). [Benchmarks](benchmarks/gemma.md)
 
@@ -590,3 +590,5 @@ Support for Gemma 4 was begun by [ppkrol](https://github.com/ppkrol) (#150). [Be
 Larger pictures are reduced first. NemoChonk was measured with an early version. Qwen4 took 0.1 s for 500 x 380 pixels and 1.1 s for 1500 x 900.
 For these two, the picture reader alone needs 0.06 and 0.7 s with Qwen3.8-Flash-Next, and 0.11 and 1.1 s with DeepSeek. The first picture
 after a start takes a second or two longer. Muse Glimmer reads a picture where some of its weights lie and puts these back afterwards, so pictures need no room beside the chat; the copy takes 1.2 GiB of RAM.
+
+The NemoChonk and Qwen4 picture readers (Qwen3.8-Flash-Next uses the same Qwen4 reader) stay in RAM by default (page-locked when possible), as in 0.6.5. If RAM is short, or with `--eyes-memory file`, their weights stay in the GGUF file and stream from it while a picture is read; the page cache holds what fits. For NemoChonk this includes BF16, F16 and Q8_0 reader files. Muse Glimmer, DeepSeek and Gemma 4 load their reader into RAM. With `pyroclast see` on `docs/img/page-chat.png` on 0.7.1, the default RAM reader peaks at 3.57 GiB for BF16 NemoChonk, 2.09 GiB for Q8_0 NemoChonk and 1.26 GiB for Qwen4; the file fallback uses 0.58, 0.54 and 0.48 GiB. Picture outputs are byte-identical between the modes and match 0.6.8. [0.7.1 measurements](bench-results/2026-12-30-eyes-071/README.md) and [0.6.8 measurements](bench-results/2026-12-29-eyes-068/README.md).

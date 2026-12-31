@@ -369,14 +369,15 @@ impl Engine {
         self.step = self.step.wrapping_add(1).max(1);
     }
     /// Attention of a layer in such a pass: all chats in one launch, each with its own keys, position and units.
-    pub(super) fn look_all(&self, layer: usize, n: usize, spans: &[(usize, usize, usize, usize)]) {
+    pub(super) fn look_all(&self, layer: usize, n: usize, spans: &[(usize, usize, usize, usize)], sums: Ptr) {
         let (f, k) = (far(layer), &self.k);
         let (d, kind) = (if f { FAR } else { NEAR }, f as usize);
         let [prep, look, join] = if f { self.far_all } else { [k.c_prep_near, k.c_near, k.c_join_near] };
         let (a, all) = Spans::new(self.keys(layer, 0, 0, n), spans, f, KV[kind], &|slot| { let (k, v) = self.place(layer, slot); (k, v, 0) });
         self.main.launch(prep, ((qkv(f) / d) as u32, n as u32), d as u32, &a);
         self.main.launch(look, (all, 1), GROUP[kind].1, &a);
-        self.main.launch(join, (HEADS as u32, n as u32), d as u32, &a);
+        let g = (HEADS as u32, n as u32);
+        if sums != 0 { self.main.launch(if f { self.far_sums[1] } else { k.c_join_near_s }, g, d as u32, &Summed { a, sums }); } else { self.main.launch(join, g, d as u32, &a); }
     }
     /// Does a token that shares its pass with other chats get the same bits as alone? Every chat repeats its last tokens.
     pub(super) fn compare_chats(&mut self) -> Result<String, String> {

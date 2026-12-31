@@ -2,7 +2,7 @@
 // at a time instead of sixteen, so the results are the same to the last bit: change both together.
 use super::experts::{place, place_in, tile, TILE};
 use super::iq;
-use super::kq::{by16, less, look, scales_of, Matrix, Scales, LOOK};
+use super::kq::{books_for, by16, first_of, less, look, scales_of, tight_block, Matrix, Scales, IQ2_T, LOOK};
 use super::nv::UE;
 use crate::cpu::sum16;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
@@ -124,7 +124,12 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 /// q of 32 weights as four vectors of f32.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn k_block<const TY: u32>(low: *const u8, ext: *const u32, k: usize) -> [__m256; 4] {
+unsafe fn k_block<const TY: u32>(books: &[u64; 1024], low: *const u8, ext: *const u32, k: usize) -> [__m256; 4] {
+    if TY == IQ2_T {
+        let q = tight_block(books, low, ext as _, k);
+        let (a, b) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+        return [a, _mm_unpackhi_epi64(a, a), b, _mm_unpackhi_epi64(b, b)].map(|v| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)));
+    }
     let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(low.add(k * 16) as _));
     let mut q = _mm256_and_si256(_mm256_srlv_epi64(v, _mm256_setr_epi64x(0, 0, 4, 4)), _mm256_set1_epi8(15));
     let upper = |p: *const u32| _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(p.read_unaligned() as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi8(1));
@@ -147,12 +152,12 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
     let mut a = [[_mm256_setzero_ps(); 2]; 32];
     let mut off = [0f32; 32];
     let mut s = Scales::new();
-    let ext = m.ext;
+    let (ext, books) = (m.ext, books_for(TY));
     let all = m.n / (KB * 32);
     let step = tile(all, q) * 2;
     for c in (0..KB).step_by(2) {
         let at = place_in(all, q, c, KB);
-        if c + 2 < KB { for l in 0..16 { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * 16 + l * 64) as _); } }
+        if c + 2 < KB { for l in 0..first_of(TY) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
         scales_of(&m, q, c, KB, at, 32, &mut s);
         let xp = x.add(c * 32);
         let t = &sums[c * 2..c * 2 + 4];
@@ -160,8 +165,8 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
         let one = |v: &f32| _mm256_broadcast_ss(v);
         for r in 0..32 {
             let (i, j) = (r * 2, r * 2 + 1);
-            let u = k_block::<TY>(m.m, ext, at + i);
-            let w = k_block::<TY>(m.m, ext, at + j);
+            let u = k_block::<TY>(books, m.m, ext, at + i);
+            let w = k_block::<TY>(books, m.m, ext, at + j);
             for h in 0..2 {
                 if by16(TY) {
                     let mut b = _mm256_fmadd_ps(_mm256_mul_ps(u[h], x(h)), one(&s.a[i]), a[r][h]);
@@ -185,18 +190,18 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
 pub unsafe fn k_gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const f32], rows: usize, y: &[*mut f32]) {
     let mut piece = Piece([0.0; NR * 64]);
     let mut s = Scales::new();
-    let ext = m.ext;
+    let (ext, books) = (m.ext, books_for(TY));
     let all = m.n / (KB * 32);
     for q in (0..rows).step_by(NR) {
         let step = tile(all, q) * 2;
         let mut a: Sums = [[[_mm256_setzero_ps(); 2]; NR]; 32];
         for c in (0..KB).step_by(2) {
             let at = place_in(all, q, c, KB);
-            if c + 2 < KB { for l in 0..NR / 2 { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * 16 + l * 64) as _); } }
+            if c + 2 < KB { for l in 0..(NR * first_of(TY)).div_ceil(32) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
             scales_of(&m, q, c, KB, at, NR, &mut s);
             let pp = piece.0.as_mut_ptr();
             for b in 0..NR * 2 {
-                let v = k_block::<TY>(m.m, ext, at + b);
+                let v = k_block::<TY>(books, m.m, ext, at + b);
                 for i in 0..4 {
                     let (f, l) = if i < 2 { (&s.a[b], &s.la[b]) } else { (&s.b[b], &s.lb[b]) };
                     _mm256_store_ps(pp.add(b * 32 + i * 8), _mm256_fmsub_ps(v[i], _mm256_broadcast_ss(f), _mm256_broadcast_ss(l)));

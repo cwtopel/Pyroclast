@@ -26,6 +26,8 @@ const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts 
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to
+use super::experts::PIECES;
+use super::iq::Layout;
 use super::model::{FEW, SHORT, Signs}; // the draft head proposes the most common tokens: the first rows of the output head
 const EXTRA: usize = 4096; // rare words, from row FEW on, that it may propose besides because the chats have shown them; whole groups of `s_max`
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
@@ -224,7 +226,7 @@ impl Kernels {
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_choose d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside d_idx_score_l d_beside }
+batch_kernels! { d_choose d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside d_idx_score_l d_beside | d_ffn2_whole d_ffn2_col4 }
 /// Short attention rows use a 32-thread softmax; it gives the same bits as the 256-thread one for up to 256 keys.
 fn soft_launch(k: &Kernels, keys: usize) -> (Kernel, u32) { if keys <= 256 { (k.a_soft_short, 32) } else { (k.a_soft, 256) } }
 fn chats_soft_launch(k: &Kernels, keys: usize) -> (Kernel, u32) { if keys <= 256 { (k.c_soft_short, 32) } else { (k.c_soft, 256) } }
@@ -241,8 +243,18 @@ fn prompt_kind() -> Prompt {
         _ => Prompt::Tiles,
     })
 }
-/// GPU groups for the second matrices of a token's experts: rows of i-quants are read whole, 16 per group; of the others only the columns that count.
-fn second_groups(kind: usize) -> u32 { (KX * if super::iq::whole(kind) { L / 16 } else { 6 }) as u32 }
+/// Rows that a group takes of a matrix with 3072 columns that may be in few bits; half as many columns, twice the rows. FEW_RW in kernels/iqn.h.
+fn few_rows(iq: bool) -> usize { if iq && hip::gpu().rdna2() { 16 } else { 4 } }
+/// Groups of the kernel for the second matrices of the experts of `t` tokens and of the shared expert, and the threads of one: `ffn2` in
+/// kernels/nemochonk.cpp. `iq`: whether the file has i-quants.
+fn second_size(layout: Layout, t: usize, iq: bool) -> (u32, u32) {
+    let (shared_rows, per_expert, threads) = match layout {
+        Layout::Columns => (few_rows(iq), PIECES, 128),
+        Layout::Rows => (few_rows(iq), L / if hip::gpu().rdna2() { 32 } else { 16 }, 128), // X_SECOND in kernels/iqn.h
+        Layout::Col4 => (16, PIECES, 512),
+    };
+    (groups(H, shared_rows) + (t * KX * per_expert) as u32, threads)
+}
 
 /// Bytes that `p_gdp_blocks` writes per 16 tokens.
 const BLOCK: usize = 24 * 4768 * 2;
@@ -931,6 +943,12 @@ fn iq_test_of(more: bool) -> Result<(), String> {
     let xf: Vec<f32> = xh.iter().map(|&h| f16_to_f32(h)).collect();
     let floats = |p: Ptr, n: usize| { let mut v = vec![0f32; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 4); s.sync(); v };
     let halves = |p: Ptr, n: usize| { let mut v = vec![0u16; n]; s.copy_d2h(v.as_mut_ptr() as _, p, n * 2); s.sync(); v.iter().map(|&h| f16_to_f32(h)).collect::<Vec<f32>>() };
+    let second = |kind: usize, t: usize, f: &FfnA| {
+        let layout = iq::layout(kind);
+        let name = match layout { Layout::Columns => "d_ffn2", Layout::Rows => "d_ffn2_whole", Layout::Col4 => "d_ffn2_col4" };
+        let (n, threads) = second_size(layout, t, true);
+        s.launch(module.get(&format!("{name}_t{t}")), (n, 1), threads, f);
+    };
     // the shared expert's matrices, 8 bits
     let q8: Vec<u8> = (0..I * H).map(|_| (bits() % 255) as u8).collect();
     let sc: Vec<u16> = (0..I * H / 32).map(|_| f32_to_f16(1e-4 + (bits() % 100) as f32 * 1e-6)).collect();
@@ -976,10 +994,10 @@ fn iq_test_of(more: bool) -> Result<(), String> {
         for t in [1usize, 3, VT] {
             let f = FfnA { sw: dq, ss: dsc, sx: dxs, sy, arena: arena + k as Ptr, route: r, ex: dxf, ey };
             s.zero(ey, VT * KX * I * 4); s.zero(part, VT * KX * L * 4);
-            s.launch(module.get(&format!("d_ffn1_t{t}")), (1024 + groups(t * 640, 3), 1), 96, &f);
+            s.launch(module.get(&format!("d_ffn1_t{t}")), (groups(I, few_rows(true)) + groups(t * 640, 3), 1), 96, &f);
             s.sync();
             let mid = floats(ey, t * KX * I);
-            s.launch(module.get(&format!("d_ffn2_t{t}")), (768 + t as u32 * second_groups(k), 1), 128, &FfnA { ex: ey, ey: part, ..f });
+            second(k, t, &FfnA { ex: ey, ey: part, ..f });
             s.sync();
             let (out, shared) = (floats(part, t * KX * L), floats(sy, t * H));
             let row = |v: &[f32], n: usize, t: usize, k: usize| v[(t * KX + k) * n..(t * KX + k + 1) * n].to_vec();
@@ -1059,7 +1077,7 @@ fn iq_test_of(more: bool) -> Result<(), String> {
             let m = all.few(k, n, |b| { list = up(b.as_ptr(), b.len()); list });
             for t in [1usize, 3, 6, VT] {
                 s.zero(y, t * m.n * 4);
-                s.launch(module.get(&format!("d_gemv_{k}_t{t}")), (groups(m.n, if k == 3072 { 4 } else { 8 }), 1), 96, &Gemv { w: m.w, s: m.s, x: dxw, y, rows: m.n as i32 });
+                s.launch(module.get(&format!("d_gemv_{k}_t{t}")), (groups(m.n, few_rows(true) * if k == 3072 { 1 } else { 2 }), 1), 96, &Gemv { w: m.w, s: m.s, x: dxw, y, rows: m.n as i32 });
                 s.sync();
                 told(&format!("writing, {k} columns, {} part(s), {t} token(s)", parts.len()), &floats(y, t * m.n), &want[..t].concat(), 1e-6);
             }
@@ -1075,15 +1093,18 @@ fn iq_test_of(more: bool) -> Result<(), String> {
         for (k, rows, first) in [(3072usize, 4096usize, true), (4096, 3072, false)] {
             let (file, p) = part_of(ty, rows, k);
             let m = Parts { p: std::array::from_fn(|i| if i == 0 { p } else { Part::default() }), n: 1, pad: 0 }.few(k, rows, |_| unreachable!());
-            let f = FfnA { sw: m.w, ss: m.s, sx: dxw, sy: y, arena: kinds[0] as Ptr, route: none, ex: 0, ey: 0 };
-            for t in [1usize, VT] {
+            // every kernel for second matrices calculates the shared expert's too
+            let ways = if first { vec![kinds[0]] } else { vec![kinds[0], kinds[2], iq::kind([MXFP4; 2]).unwrap()] };
+            for (kind, t) in ways.into_iter().flat_map(|kind| [(kind, 1usize), (kind, VT)]) {
+                let f = FfnA { sw: m.w, ss: m.s, sx: dxw, sy: y, arena: kind as Ptr, route: none, ex: 0, ey: 0 };
                 s.zero(y, t * rows * 4);
-                if first { s.launch(module.get(&format!("d_ffn1_t{t}")), (1024, 1), 96, &f); } else { s.launch(module.get(&format!("d_ffn2_t{t}")), (768 + t as u32 * second_groups(kinds[0]), 1), 128, &f); }
+                if first { s.launch(module.get(&format!("d_ffn1_t{t}")), (groups(I, few_rows(true)), 1), 96, &f); } else { second(kind, t, &f); }
                 s.sync();
                 let y = floats(y, t * rows);
                 let pick: Vec<usize> = (0..rows).step_by(61).collect();
                 let want: Vec<f64> = pick.iter().map(|&r| { let v = dot(&row(ty, &file, r, k), t - 1); if first { act(v) } else { v } }).collect();
-                told(&format!("shared expert, {} half, {t} token(s)", if first { "first" } else { "second" }), &pick.iter().map(|&r| y[(t - 1) * rows + r]).collect::<Vec<_>>(), &want, 1e-6);
+                let half = if first { "first half".into() } else { format!("second half beside {:?}", iq::layout(kind)) };
+                told(&format!("shared expert, {half}, {t} token(s)"), &pick.iter().map(|&r| y[(t - 1) * rows + r]).collect::<Vec<_>>(), &want, 1e-6);
             }
             hip::free(p.w);
         }
@@ -1578,6 +1599,13 @@ impl Engine {
     fn near_over(&mut self) {}
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    /// The recurrence leaves one after every SUB tokens, for all layers, until the ring comes round again.
+    fn inside(&self, t: usize) -> Option<(usize, Ptr)> {
+        let subs = t.div_ceil(SUB);
+        let j = (1..subs).rev().find(|j| t - j * SUB >= 64)?;
+        Some((t - j * SUB, self.state[(self.ring + RING - (subs - j)) % RING]))
+    }
     fn tokens_after(&self, t: usize) -> usize { t }
 }
 /// The blocks from a.kv, their end, downwards: `block` bytes each, of which `layer` are the keys and values of a layer.
@@ -1609,7 +1637,7 @@ impl Engine {
         if t >= WIDE_FROM || self.m.iq { (XT_WIDE.0, XT_WIDE.1, self.k.p_expert1_wide, self.k.p_expert2_wide) } else { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
     }
     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
-        let (k, per, th) = match m.k { 768 => (self.kt.d_gemv_768, 16, 96), 1536 => (self.kt.d_gemv_1536, 8, 96), 3072 => (self.kt.d_gemv_3072, 4, 96), 4096 => (self.kt.d_gemv_4096, 4, 128), 6144 => (self.kt.d_gemv_6144, 4, 192), 12288 => (self.kt.d_gemv_12288, 4, 384), _ => unreachable!() };
+        let (k, per, th) = match m.k { 768 => (self.kt.d_gemv_768, 16, 96), 1536 => (self.kt.d_gemv_1536, 2 * few_rows(self.m.iq), 96), 3072 => (self.kt.d_gemv_3072, few_rows(self.m.iq), 96), 4096 => (self.kt.d_gemv_4096, 4, 128), 6144 => (self.kt.d_gemv_6144, 4, 192), 12288 => (self.kt.d_gemv_12288, 4, 384), _ => unreachable!() };
         self.main.launch(k[t - 1], (groups(m.n, per), 1), th, &Gemv { w: m.w, s: m.s, x, y, rows: m.n as i32 });
     }
     fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, act: bool) {
@@ -1676,7 +1704,7 @@ impl Engine {
                     mail: p(self.mails) + (q.mi * VT * 4096) as Ptr, seq: seq_of(step, q.mi), batch: tn,
                 };
                 let w = match &blk.mixer { Mixer::Gdp(g) => &g.proj, Mixer::Attn(a) => &a.proj };
-                s.launch(kt.d_choose[i], (CHOOSERS + groups(w.n, 4), 1), 96, &Choose { r, o, g: Gemv { w: w.w, s: w.s, x: sc.xa, y: sc.proj, rows: w.n as i32 }, done: sc.token + 200 });
+                s.launch(kt.d_choose[i], (CHOOSERS + groups(w.n, few_rows(m.iq)), 1), 96, &Choose { r, o, g: Gemv { w: w.w, s: w.s, x: sc.xa, y: sc.proj, rows: w.n as i32 }, done: sc.token + 200 });
             }
             match &blk.mixer {
                 Mixer::Gdp(g) => {
@@ -1747,6 +1775,13 @@ impl Engine {
             self.rest(&m, b, n, r1, r2);
         }
     }
+    /// The second matrices of the experts of layer `mi` for `t` tokens, and of the shared expert.
+    fn second(&self, mi: usize, t: usize, f: &FfnA) {
+        let layout = super::iq::layout(self.m.kind(mi));
+        let k = match layout { Layout::Columns => self.kt.d_ffn2, Layout::Rows => self.kt.d_ffn2_whole.unwrap(), Layout::Col4 => self.kt.d_ffn2_col4.unwrap() };
+        let (n, threads) = second_size(layout, t, self.m.iq);
+        self.main.launch(k[t - 1], (n, 1), threads, f);
+    }
     /// Block `b` from the mixer's output on: the experts, and what the next block reads.
     fn rest(&self, m: &Model, b: usize, n: usize, r1: Option<(Ptr, &ReadOp)>, r2: Option<(Ptr, &ReadOp)>) {
         let (k, kt, s, sc, blk) = (self.k, self.kt, self.main, &self.sc, &m.blocks[b]);
@@ -1764,8 +1799,8 @@ impl Engine {
                 self.wide(k.d_wide, n, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                 let eh = sc.hid + (VT * I * 4) as Ptr;
                 let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: eh };
-                s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f);
-                s.launch(kt.d_ffn2[i], (768 + tn * second_groups(m.kind(q.mi)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+                s.launch(kt.d_ffn1[i], (groups(I, few_rows(m.iq)) + if moe { 0 } else { groups(n * 640, 3) }, 1), 96, &f);
+                self.second(q.mi, n, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
                 let seq = seq_of(step, q.mi);
                 let merge = Merge { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (q.mi * 64) as Ptr, cpu: p(self.replies) + (q.mi * VT * L * 4) as Ptr, norm: q.norm, out: sc.conv, seq, eps };
                 match m.blocks.get(b + 1) {
@@ -1857,8 +1892,8 @@ impl Engine {
         s.launch(k.m_norm, (1, 1), 256, &nm);
         let eh = sc.hid + (VT * I * 4) as Ptr;
         let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.na, sy: sc.hid, arena: self.arena_of(MOE), route: sc.route, ex: sc.lat, ey: eh };
-        s.launch(self.kt.d_ffn1[0], (1024 + groups(640, 3), 1), 96, &f);
-        s.launch(self.kt.d_ffn2[0], (768 + second_groups(self.m.kind(MOE)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+        s.launch(self.kt.d_ffn1[0], (groups(I, few_rows(self.m.iq)) + groups(640, 3), 1), 96, &f);
+        self.second(MOE, 1, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
         s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps });
         self.gemv(&q.up, sc.conv, sc.uu, 1);
         s.launch(k.m_norm, (1, 1), 256, &Norm { u1: sc.us, u2: sc.uu, n1: d.norm, o1: sc.dh, ..nm });
@@ -1951,8 +1986,8 @@ impl Engine {
         t("GDP projection", 32, g.proj.bytes(), &|| self.gemv(&g.proj, sc.xa, sc.proj, 1));
         t("GDP recurrence", 32, 0, &|| s.launch(k.d_gdp, (24, 1), 256, &GdpA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (32 * CONV) as Ptr, ring: 0, t: 1, eps }));
         t("GDP output", 32, g.out.bytes(), &|| self.gemv(&g.out, sc.o, sc.um, 1));
-        t("experts + shared, layer 1", 28, q.s1.bytes() + half, &|| s.launch(self.kt.d_ffn1[0], (1024 + 214, 1), 96, &f));
-        t("experts + shared, layer 2", 28, q.s2.bytes() + half, &|| s.launch(self.kt.d_ffn2[0], (768 + second_groups(m.kind(q.mi)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: sc.hid + 16384, ey: sc.part, ..f }));
+        t("experts + shared, layer 1", 28, q.s1.bytes() + half, &|| s.launch(self.kt.d_ffn1[0], (groups(I, few_rows(m.iq)) + 214, 1), 96, &f));
+        t("experts + shared, layer 2", 28, q.s2.bytes() + half, &|| self.second(q.mi, 1, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: sc.hid + 16384, ey: sc.part, ..f }));
         t("merge", 28, 0, &|| s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps }));
         t("latent up", 28, q.up.bytes(), &|| self.gemv(&q.up, sc.conv, sc.uu, 1));
         t("attention projection", 8, a.proj.bytes(), &|| self.gemv(&a.proj, sc.xa, sc.proj, 1));

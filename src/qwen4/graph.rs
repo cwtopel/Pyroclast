@@ -42,22 +42,8 @@ fn touch(m: &Model, e: usize, p: usize, j: usize) {
     let kind = m.kinds[e / EXPERTS] as usize;
     let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };
     if m.sort == super::kq::Sort::Any {
-        use super::{any, kq};
-        let piece = |which: usize, from: usize, rows: usize| {
-            let (ty, base) = (any::types(kind)[which], any::at(kind, which));
-            let (kb, all) = if which < 2 { (H / 32, XM) } else { (XM / 32, H) };
-            let bits = upper(ty, any::N) * 32 / any::N;
-            for q in (from..from + rows).step_by(32) {
-                for c in (0..kb).step_by(2) {
-                    let at = super::experts::place_in(all, q, c, kb);
-                    read(base + at * 16, 64 * 16);
-                    read(base + sc_at(any::N) + at * 2, 64 * 2);
-                    if kq::adds(ty) { read(base + sup_at(any::N) + at * 2, 64 * 2); }
-                    if bits > 0 { read(base + kq::ext_of(ty, any::N) + at * bits, 64 * bits); }
-                }
-                if !any::short(ty) { read(base + sup_at(any::N) + q * (kb / 8) * 4, 32 * (kb / 8) * 4); }
-            }
-        };
+        use super::any;
+        let piece = |which: usize, from: usize, rows: usize| any::ranges(kind, which, from, rows, read);
         if j < maths::PARTS { for which in 0..2 { piece(which, j * (XM / maths::PARTS), XM / maths::PARTS); } } else { piece(2, (j - maths::PARTS) * (H / maths::PIECES), H / maths::PIECES); }
         return;
     }
@@ -258,6 +244,8 @@ impl Engine {
     fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
     /// The tokens after the chunk that is read next.
     fn complete(&self) -> bool { true }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn near_next(&mut self, ids: &[u32], _: Option<usize>) { if self.near.on { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); } }
     /// Begins to fetch the rows of the tokens `more`, `skip` of them left out. The other buffer keeps what the GPU reads now.
@@ -1072,7 +1060,7 @@ fn any_test() -> Result<(), String> {
             // the f16 that is added centres the weights, as in real files: were all of them positive, sums would cancel out by chance
             if kq::adds(ty) { for at in kq::halves_at(ty).chunks(2) { let half = f16_to_f32(u16::from_le_bytes([b[at[0]], b[at[0] + 1]])) * if ty == Q4_1 { -8.0 } else { -16.0 }; b[at[1]..at[1] + 2].copy_from_slice(&f32_to_f16(half).to_le_bytes()); } }
             v.extend(kq::values(ty, &b));
-            unsafe { kq::store(ty, &kq::read(ty, &b), to, i, |j| seat(i * 256 + j * 32)) };
+            unsafe { kq::put(ty, ty, &b, to, i, |j| seat(i * 256 + j * 32)) };
         }
         v
     };
@@ -1098,7 +1086,7 @@ fn any_test() -> Result<(), String> {
         let e = unsafe { slot.as_mut_ptr().add(size) };
         let w: Vec<Vec<f32>> = (0..3).map(|which| fill(t[which], any::N, any::parts_of(e, kind, which), &|i| any::seat(which, i))).collect();
         // the shared expert: whole rows
-        let ts = if i < kinds.len() { any::types(kinds[(i + 4) % kinds.len()]) } else { [[F16; 3], [BF16; 3], [Q8_0, BF16, F16]][i - kinds.len()] };
+        let ts = if i < kinds.len() { any::types(kinds[(i + 4) % kinds.len()]).map(|t| if t == kq::IQ2_T { crate::gguf::IQ2_S } else { t }) /* only experts that come and go are tight */ } else { [[F16; 3], [BF16; 3], [Q8_0, BF16, F16]][i - kinds.len()] };
         let first = any::size(ts[0], any::N);
         let mut sh1 = vec![0u8; first + any::size(ts[1], any::N)];
         let mut sh2 = vec![0u8; any::size(ts[2], any::N)];

@@ -1,6 +1,6 @@
 // What the programs around an engine see of it, whichever model it runs.
 use crate::grammar::Rules;
-use crate::picture::Picture;
+use crate::picture::{EyesMemory, Picture};
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -38,7 +38,7 @@ impl Kv {
 /// `cpu_pace`: how much longer than on the PC of the estimates (`COST`) the processor takes to read an expert, and to calculate with it;
 /// None: the engine measures it. `cpu_times`: what it measured, microseconds per expert with 1 token and with 32 tokens;
 /// None: use `COST` scaled by `cpu_pace` (fixed `--prefill-cpu-cost*` or no reference times).
-pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub cpu_times: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, /// whether --chunk was given
+pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub cpu_times: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub eyes_memory: EyesMemory, pub chunk: usize, /// whether --chunk was given
     pub chunk_asked: bool, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, /// whether --ctx was given
     pub ctx_asked: bool, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize, /// chats at once
     pub slots: usize }
@@ -87,7 +87,7 @@ pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups
 
 /// One model on one GPU, with one conversation at a time or, with --slots, several. src/engine.rs implements it once per model.
 pub trait Engine: Send {
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize);
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String>;
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool);
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>);
     fn prefill(&mut self, ids: &[u32]);
@@ -156,7 +156,7 @@ pub trait Engine: Send {
     fn settle(&mut self, _busy: &[usize]) -> Vec<usize> { vec![] }
     fn select(&mut self, _slot: usize) {}
     /// `prepare` for the present slot, but at most about `most` tokens: (tokens known already, tokens read, whether that was all).
-    fn read(&mut self, _ids: &[u32], _most: usize) -> (usize, usize, bool) { unreachable!() }
+    fn read(&mut self, _ids: &[u32], _most: usize) -> Result<(usize, usize, bool), String> { unreachable!() }
     fn begin(&mut self, _first: u32, _max: usize, _sp: &Sampling) {}
     /// Goes on with these answers, until one is over or `pause` is set, or for a while.
     fn write(&mut self, _pens: &mut [Pen]) {}

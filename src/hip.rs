@@ -224,6 +224,8 @@ fn settle_queues() {
     let v: Vec<u32> = nodes.flatten().filter_map(|n| std::fs::read_to_string(n.path().join("properties")).ok()?.lines().find_map(|l| l.strip_prefix("gfx_target_version ")?.trim().parse().ok())).collect();
     if only_rdna2(&v) { std::env::set_var("GPU_MAX_HW_QUEUES", "1"); eprintln!("  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)"); }
 }
+/// Whether all streams share one hardware queue (Linux; on Windows a record is what sends off the work before it): then an event recorded after a copy holds up the kernels of every stream until the copy is done.
+pub fn one_queue() -> bool { static ONE: OnceLock<bool> = OnceLock::new(); *ONE.get_or_init(|| cfg!(target_os = "linux") && std::env::var("GPU_MAX_HW_QUEUES").is_ok_and(|v| v.trim() == "1")) }
 #[cfg(test)]
 #[test] fn finds_rdna2_alone() {
     for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[90012, 100301], true), (&[90012, 110000], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
@@ -286,8 +288,10 @@ pub fn free(p: Ptr) { ck(unsafe { (api().hipFree)(p as H) }, "hipFree"); }
 
 /// The groups (tokens, weight rows) of a prompt's multiplication, and whether neighbouring groups go along the rows: then they share the
 /// tokens they read, otherwise the weights. The shorter side goes first, so that the groups that run at once share both.
-pub fn tiles(tokens: usize, rows: usize) -> ((u32, u32), bool) {
-    let (t, r) = (tokens.div_ceil(128) as u32, rows.div_ceil(128) as u32);
+pub fn tiles(tokens: usize, rows: usize) -> ((u32, u32), bool) { tiles_of(tokens, rows, 128, 128) }
+/// The same for groups of `tt` tokens x `rr` rows.
+pub fn tiles_of(tokens: usize, rows: usize, tt: usize, rr: usize) -> ((u32, u32), bool) {
+    let (t, r) = (tokens.div_ceil(tt) as u32, rows.div_ceil(rr) as u32);
     if r <= 2 * t { ((r, t), true) } else { ((t, r), false) }
 }
 
@@ -357,6 +361,14 @@ impl Event {
     pub fn done(&self) -> bool { unsafe { (api().hipEventQuery)(self.0) == 0 } }
     pub fn free(self) { ck(unsafe { (api().hipEventDestroy)(self.0) }, "hipEventDestroy"); }
     pub fn wait(&self) { ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
+}
+/// A set of events freed when it goes out of scope, also on an error.
+pub struct Events<const N: usize>(pub [Event; N]);
+impl<const N: usize> Events<N> {
+    pub fn new() -> Self { Events(std::array::from_fn(|_| Event::new())) }
+}
+impl<const N: usize> Drop for Events<N> {
+    fn drop(&mut self) { for e in self.0 { e.free(); } }
 }
 
 /// An event that is recorded again and again while others still wait for it. On Linux several take turns, so that none is recorded again
@@ -440,9 +452,17 @@ impl Module {
         try_ck(unsafe { (api().hipModuleLoadData)(&mut m, code.as_ptr() as _) }, "hipModuleLoadData")?;
         Ok(Module(m))
     }
+    /// A kernel that not every build of a model's kernels has.
+    pub fn find(&self, name: &str) -> Option<Kernel> {
+        let (mut f, name) = (null_mut(), CString::new(name).unwrap());
+        (unsafe { (api().hipModuleGetFunction)(&mut f, self.0, name.as_ptr()) } == 0 && !f.is_null()).then_some(Kernel(f))
+    }
     pub fn get(&self, name: &str) -> Kernel {
-        let c = CString::new(name).unwrap();
-        let mut f = null_mut();
+        // A prompt's kernel may have a twin that gives the same numbers sooner (`gemm_ahead` in kernels/gemm.h). PYROCLAST_AHEAD=0 leaves it out.
+        if name.starts_with("p_") && std::env::var("PYROCLAST_AHEAD").as_deref() != Ok("0") {
+            if let Some(twin) = self.find(&format!("{name}_ahead")) { return twin; }
+        }
+        let (mut f, c) = (null_mut(), CString::new(name).unwrap());
         ck(unsafe { (api().hipModuleGetFunction)(&mut f, self.0, c.as_ptr()) }, name);
         Kernel(f)
     }
